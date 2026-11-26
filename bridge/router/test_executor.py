@@ -1,0 +1,84 @@
+import asyncio
+import json
+import os
+from pathlib import Path
+import sys
+import tempfile
+import unittest
+import uuid
+from unittest.mock import patch
+
+import executor
+
+
+class ExecutorTests(unittest.IsolatedAsyncioTestCase):
+    def setUp(self):
+        self.peer = str(uuid.uuid4())
+        self.project = self.enterContext(tempfile.TemporaryDirectory())
+        self.options = {"task":"first line\n第二行", "working_dir":self.project, "timeout_seconds":5}
+
+    def test_cli_arguments_keep_the_task_on_stdin(self):
+        with patch.object(executor, "executable", side_effect=lambda name: name):
+            args, data = executor.invocation("Gemini", self.options, self.peer, {"GEMINI_API_KEY":"fixture","TASK_MONITOR_AGY_PROVIDER":"api"})
+            self.assertEqual(json.loads(data)["message"]["content"], self.options["task"])
+            self.assertEqual(args[args.index("--conversation")+1], self.peer)
+            self.assertIn('{"modelProvider":"gemini"}', args)
+            args, data = executor.invocation("Codex", {**self.options,"model":"example","mode":"act"}, self.peer, {})
+            self.assertIn("--dangerously-bypass-approvals-and-sandbox",args)
+            self.assertNotIn("--sandbox",args)
+            self.assertEqual(args[-3:],["resume",self.peer,"-"])
+            self.assertEqual(data.decode(),self.options["task"])
+            args, _ = executor.invocation("Codex", {**self.options,"mode":"reason"}, None, {})
+            self.assertEqual(args[args.index("--sandbox")+1],"read-only")
+            args, _ = executor.invocation("Claude", {**self.options,"mode":"act"}, None, {})
+            self.assertIn("--dangerously-skip-permissions",args)
+            self.assertNotIn("--permission-mode",args)
+            args, _ = executor.invocation("Claude", {**self.options,"mode":"read"}, None, {})
+            self.assertEqual(args[args.index("--permission-mode")+1],"plan")
+            args, _ = executor.invocation("Claude", {**self.options,"mode":"reason"}, None, {})
+            self.assertEqual(args[args.index("--tools")+1],"")
+            with self.assertRaises(executor.BeforeSend):
+                executor.invocation("Gemini", self.options, None, {"TASK_MONITOR_AGY_PROVIDER":"api"})
+            args, _ = executor.invocation("Gemini", self.options, None, {})
+            self.assertNotIn("--settings", args)
+            options = {**self.options, "mode": "act"}
+            args, _ = executor.invocation("Gemini", options, None, {})
+            self.assertIn("--dangerously-skip-permissions", args)
+            self.assertNotIn("--sandbox", args)
+            self.assertNotIn("--mode", args)
+            args, _ = executor.invocation("Gemini", {**options, "sandbox": True}, None, {})
+            self.assertIn("--sandbox", args)
+            args, _ = executor.invocation("Gemini", {**self.options, "mode": "reason"}, None, {})
+            self.assertNotIn("--dangerously-skip-permissions", args)
+            self.assertNotIn("--mode", args)
+        self.assertNotIn(self.options["task"],args)
+
+    def test_gemini_rejects_inconsistent_or_missing_final_reply(self):
+        start = {"event":"init", "conversation_id":self.peer}
+        for final in ({"status":"ERROR","conversation_id":self.peer,"response":"partial"},
+                      {"status":"SUCCESS","conversation_id":str(uuid.uuid4()),"response":"wrong"},
+                      {"status":"SUCCESS","conversation_id":self.peer,"response":""}):
+            payload = "\n".join(map(json.dumps,[start,{"event":"result","result":final}]))
+            with self.assertRaises(ValueError):
+                executor.receipt("Gemini",payload,self.peer)
+
+    async def test_child_cwd_unicode_stdin_and_verified_codex_receipt(self):
+        program = ("import sys,os,json; text=sys.stdin.buffer.read().decode();"
+                   "events=[dict(type='thread.started',thread_id=sys.argv[1]),"
+                   "dict(type='item.completed',item=dict(type='agent_message',text=os.getcwd()+'|'+text)),"
+                   "dict(type='turn.completed')]; print('\\n'.join(map(json.dumps,events)))")
+        def invoke(provider, opts, peer, env):
+            return [sys.executable,"-c",program,self.peer], opts["task"].encode()
+        with patch.object(executor,"invocation",side_effect=invoke):
+            sid,answer = await executor.dispatch("Codex",self.options,self.peer,dict(os.environ))
+            self.assertEqual(sid,self.peer)
+            folder,task = answer.split("|",1)
+            self.assertEqual(Path(folder),Path(self.project))
+            self.assertEqual(task,self.options["task"])
+
+    async def test_timeout_terminates_child_without_retry(self):
+        args = [sys.executable,"-c","import time;time.sleep(30)"]
+        with patch.object(executor,"invocation",return_value=(args,b"")) as call:
+            with self.assertRaises(TimeoutError):
+                await executor.dispatch("Codex",{**self.options,"timeout_seconds":1},None,dict(os.environ))
+            self.assertEqual(call.call_count,1)

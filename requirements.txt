@@ -1,0 +1,8 @@
+Pillow==13.0.0
+psutil==7.2.2
+pystray==0.19.5
+six==1.17.0
+tomlkit==0.13.3
+zstandard==0.25.0
+PyYAML==6.0.3
+mcp==1.30.0
