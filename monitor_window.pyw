@@ -35,6 +35,7 @@ import os
 import queue
 import subprocess
 import sys
+import sqlite3
 import threading
 import time
 import traceback
@@ -48,6 +49,8 @@ from tkinter import font as tkfont
 from tkinter import ttk, simpledialog
 from monitor_quota import QuotaFeed
 from monitor_bindings import BindingPage, group_titles
+from monitor_meow import ReplyStore
+from monitor_meow_page import ReplyPage
 from monitor_result_view import ResultView
 from monitor_timeline import TimelineView
 from monitor_glass import apply_glass
@@ -143,7 +146,7 @@ class TaskRecord:
         'id', 'direction', 'title', 'prompt', 'requested_model',
         'reported_model', 'status', 'activity', 'result', 'receipt_error',
         'started', 'updated', 'events', 'source_id', 'receipt_time', 'cwd', 'host_messages', 'parent_id', 'codex_chat', 'dispatched_at',
-        'caller_session', 'receipt_peer', 'delivery_id',
+        'caller_session', 'receipt_peer', 'delivery_id', 'turn_id',
     )
 
     def __init__(self, **kw):
@@ -241,7 +244,7 @@ def _home_tasks(records, pinned, now, days, minimum):
 
 def _codex_chat(raw):
     source, _, target = str(raw.get('direction', '')).partition(' → ')
-    if source=='Codex' and target in ('Gemini','DSH'):
+    if raw.get('target')=='codex_turn' or (source=='Codex' and target in ('Gemini','DSH')):
         owner=raw.get('caller_session')
     elif source=='Gemini' and target=='Codex' and raw.get('caller_session'):
         owner=raw.get('verified_peer') or raw.get('child_id')
@@ -289,6 +292,7 @@ def _normalize_task(raw, index: int):
         parent_id=_as_str(raw.get('parent_id')),
         codex_chat=_codex_chat(raw),
         dispatched_at=_as_time(raw.get('dispatched_at')) or _as_time(raw.get('started')),
+        turn_id=_as_str(raw.get('turn_id')),
         caller_session=_as_str(raw.get('caller_session')),
         receipt_peer=_as_str(raw.get('verified_peer') or (raw.get('child_id') if raw.get('target')=='dsh_agent' else '')),
         delivery_id=_as_str(raw.get('delivery_id')),
@@ -510,10 +514,11 @@ class BackendWorker(threading.Thread):
     """
 
     def __init__(self, factory, generation: int, out_queue: 'queue.Queue',
-                 name: str = 'monitor-backend'):
+                 name: str = 'monitor-backend', reply_store=None):
         super().__init__(name='%s-%d' % (name, generation), daemon=True)
         self._factory = factory
         self.generation = generation
+        self._reply_store = reply_store
         self._out = out_queue
         self._wake = threading.Event()
         self._stop_event = threading.Event()
@@ -551,6 +556,12 @@ class BackendWorker(threading.Thread):
             try:
                 monitor = self._ensure_monitor()
                 raw = monitor.snapshot()
+                phone_warning = ''
+                if self._reply_store:
+                    try:
+                        raw = self._reply_store.add_missing_cards(raw)
+                    except (OSError, sqlite3.Error):
+                        phone_warning = '手机续办记录暂不可读'
                 tasks = normalize_snapshot(raw)
             except BaseException as exc:  # noqa: BLE001 - 后端任何异常都要可见
                 detail = self._describe_error(exc)
@@ -560,7 +571,7 @@ class BackendWorker(threading.Thread):
                     at=time.time(), elapsed=time.time() - started))
             else:
                 self._out.put(PollResult(
-                    self.generation, True, tasks=tasks, error='；'.join(getattr(monitor, 'warnings', ())),
+                    self.generation, True, tasks=tasks, error='；'.join(filter(None, (*getattr(monitor, 'warnings', ()), phone_warning))),
                     at=time.time(), elapsed=time.time() - started))
         _log('后台线程退出 generation=%d' % self.generation)
 
@@ -897,7 +908,7 @@ def build_tray_menu(pystray, post, menu_state):
                             pystray.MenuItem('至少显示项目数', minimum),
                             item('查看全部历史任务', 'all_history', True),
                             pystray.Menu.SEPARATOR,
-                            item('额度明细', 'quota', True), item('刷新', 'refresh'), item('重连', 'reconnect'))
+                            item('MeoW 手机续办', 'phone'), item('额度明细', 'quota', True), item('刷新', 'refresh'), item('重连', 'reconnect'))
     return pystray.Menu(item('定位监视器', 'show', default=True), pystray.MenuItem('设置', settings),
                         pystray.Menu.SEPARATOR, item('退出监视器', 'quit'))
 
@@ -1335,12 +1346,15 @@ class MonitorWindow:
         self._chain_text.bind('<Leave>', lambda _e: self._chain_text.configure(cursor='xterm'), add='+')
         self._sync_chain_theme()
         notebook.hide(self._chain_page)
+        self._phone_text = self._add_tab(notebook, '手机')
+        self._phone = ReplyPage(self, self._phone_text, self._options.get('reply_store'))
         self._results = ResultView(self._result_text, self._px, self._open_result_file)
         self._timeline = TimelineView(self._events_text, self._px, _clock)
         self._result_text.raw_text = lambda: self._by_id[self._selected_id].result if self._selected_id in self._by_id else ''
         self._events_text.raw_text = lambda: self._timeline.raw
         notebook.bind('<<NotebookTabChanged>>', self._read_visible_result)
         notebook.bind('<<NotebookTabChanged>>', lambda _:self._bindings.show(), add='+')
+        notebook.bind('<<NotebookTabChanged>>', lambda _:self._phone.show(), add='+')
         for sequence in ('<Button-1>', '<FocusIn>', '<MouseWheel>'):
             self._result_text.bind(sequence, self._read_visible_result, add='+')
         copy = ttk.Button(notebook, text='复制', width=4, style='Copy.TButton',
@@ -1792,7 +1806,8 @@ class MonitorWindow:
     # 后台线程与轮询
     # ------------------------------------------------------------------
     def _start_worker(self):
-        worker = BackendWorker(self._factory, self._generation, self._out_queue)
+        worker = BackendWorker(self._factory, self._generation, self._out_queue,
+                               reply_store=self._options.get('reply_store'))
         self._worker = worker
         self._pending_generation = None
         self._pending_since = None
@@ -1915,6 +1930,9 @@ class MonitorWindow:
             else:
                 self._statusbar.grid_remove()
             self._placement.save()
+        elif action == 'phone':
+            self._notebook.select(self._phone.frame)
+            self._phone.show()
         elif action == 'quota':
             self._toggle_quota()
         elif action in ('layout_wide', 'layout_narrow'):
@@ -1960,6 +1978,7 @@ class MonitorWindow:
                              COLOR_BAD)
             if not self._tasks:
                 self._render_empty_error(result.error)
+        self._phone.refresh()
         self._update_meta(result)
 
     @staticmethod
@@ -2526,6 +2545,9 @@ class MonitorWindow:
             self._title_expanded = False
         self._selected_id = key
         self._render_detail(task)
+        if self._notebook.select()==str(self._phone.frame):
+            self._phone.show()
+            return
         if self._notebook.select()==str(self._binding_text.master):
             return
         style = _status_style(task.status)
@@ -2699,7 +2721,7 @@ class MonitorWindow:
 
     def _copy_tab(self, name: str):
         widget = {'请求': self._prompt_text, '结果': self._result_text,
-                  '时间线': self._events_text, '绑定': self._binding_text, '派单链': self._chain_text}.get(name)
+                  '时间线': self._events_text, '绑定': self._binding_text, '派单链': self._chain_text, '手机': self._phone_text}.get(name)
         if widget is None:
             return
         selected = False
@@ -2829,6 +2851,7 @@ class MonitorWindow:
             return
         self._closed = True
         self._close_transparency()
+        self._phone.close()
         self._placement.save()
         _log('开始退出')
 
@@ -2999,6 +3022,8 @@ def main(argv=None) -> int:
         options.update({'mode_label': mode_label, 'single': single, 'live_quota': not options['mock']})
         if not options['mock']:
             options['placement_file'] = os.path.join(os.environ['LOCALAPPDATA'], 'TaskMonitor', 'layout.json')
+            options['reply_store'] = ReplyStore(Path(options['placement_file']).with_name('meow.sqlite3'),
+                                                Path(os.environ.get('CODEX_HOME') or Path.home()/'.codex'))
             options['legacy_placement_file'] = os.path.join(os.environ['LOCALAPPDATA'], 'AgentMonitor', 'layout.json')
         window = MonitorWindow(root, factory, options)
         root.mainloop()
