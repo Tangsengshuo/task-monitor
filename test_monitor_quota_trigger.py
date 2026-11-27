@@ -7,9 +7,10 @@ from datetime import datetime
 from pathlib import Path
 from tempfile import TemporaryDirectory
 import unittest
-from unittest.mock import Mock
+from types import SimpleNamespace
+from unittest.mock import AsyncMock, MagicMock, Mock, patch
 
-from agy_quota_trigger import BEIJING, WINDOW, confirmed, open_db, run
+from agy_quota_trigger import BEIJING, WINDOW, bridge, confirmed, open_db, run
 from monitor_quota import Bucket
 
 
@@ -57,3 +58,46 @@ class MorningQuotaTest(unittest.TestCase):
         before = Bucket('Gemini', '5 小时', '未报告', self.slot - 5)
         after = Bucket('Gemini', '5 小时', '未报告', before.reset + WINDOW)
         self.assertTrue(confirmed(after, before, self.slot, self.sent, self.ok))
+
+    def test_missing_reply_checks_quota_and_keeps_delivery_error(self):
+        before = Bucket('Gemini', '5 小时', '100%', self.old_reset, remaining_percent=100)
+        for fraction, reset, expected in (
+                (98, self.new_reset, '已观测到新额度窗口，调用未确认'),
+                (100, self.new_reset, '调用未确认'),
+                (98, self.old_reset, '调用未确认'),
+                (98, int(self.ok) + WINDOW + 1, '调用未确认')):
+            with self.subTest(fraction=fraction, reset=reset), TemporaryDirectory() as tmp, closing(open_db(Path(tmp))) as db:
+                after = Bucket('Gemini', '5 小时', str(fraction) + '%', reset, remaining_percent=fraction)
+                read = Mock(side_effect=[before, None, after])
+                send = Mock(side_effect=ExceptionGroup('transport', [TimeoutError('CLI deadline')]))
+                times = iter([self.slot, self.sent, self.sent, self.ok])
+                clock = lambda: next(times, self.ok + 60)
+                if expected == '调用未确认':
+                    with self.assertRaises(ExceptionGroup):
+                        run(db, now=clock, sleep=lambda _: None, read=read, send=send)
+                else:
+                    self.assertEqual(run(db, now=clock, sleep=lambda _: None, read=read, send=send), 2)
+                record = db.execute('SELECT status,ok,new_reset,detail FROM runs').fetchone()
+                self.assertEqual(record, (expected, None, reset, 'CLI deadline'))
+                self.assertEqual(run(db, now=clock, read=read, send=send), 2)
+                send.assert_called_once_with()
+
+
+class BridgeDeadlineTest(unittest.IsolatedAsyncioTestCase):
+    async def test_slow_provider_can_return_one_receipt(self):
+        session = AsyncMock()
+        async def delayed_receipt(name, args, read_timeout_seconds):
+            self.assertEqual(name, 'antigravity_agent')
+            self.assertGreater(args['timeout_seconds'], 105)
+            self.assertGreater(read_timeout_seconds.total_seconds(), args['timeout_seconds'])
+            return SimpleNamespace(isError=False, structuredContent={'conversation_id':'test', 'answer':'OK'})
+        session.call_tool.side_effect = delayed_receipt
+        streams = MagicMock()
+        streams.__aenter__.return_value = (None, None)
+        context = MagicMock()
+        context.__aenter__.return_value = session
+        with (patch('agy_quota_trigger.bridge_config', return_value={'command':'fixture'}),
+              patch('agy_quota_trigger.stdio_client', return_value=streams),
+              patch('agy_quota_trigger.ClientSession', return_value=context)):
+            await bridge()
+        session.call_tool.assert_awaited_once()

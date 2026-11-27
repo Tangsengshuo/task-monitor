@@ -25,6 +25,7 @@ from monitor_quota import load_agy
 BEIJING = timezone(timedelta(hours=8))
 WINDOW = 5 * 3600
 MARGIN = 5
+CLI_TIMEOUT = 300  # Allow the configured provider to fall back after a network timeout.
 MODEL = os.environ.get('TASK_MONITOR_QUOTA_MODEL', 'gemini-3.8-flash-low')
 DATA = Path(os.environ['LOCALAPPDATA']) / 'AntigravityQuotaTrigger'
 
@@ -73,7 +74,7 @@ async def bridge(check=False):
     server = bridge_config()
     params = StdioServerParameters(command=server['command'], args=server.get('args', []),
                                    env={**os.environ, **server.get('env', {})}, cwd=server.get('cwd'))
-    async with asyncio.timeout(210), stdio_client(params, errlog=sys.stderr) as streams, ClientSession(*streams) as client:
+    async with asyncio.timeout(CLI_TIMEOUT + 60), stdio_client(params, errlog=sys.stderr) as streams, ClientSession(*streams) as client:
         await client.initialize()
         if check:
             names = {tool.name for tool in (await client.list_tools()).tools}
@@ -83,14 +84,21 @@ async def bridge(check=False):
         with tempfile.TemporaryDirectory(prefix='agy-quota-') as work:
             result = await client.call_tool('antigravity_agent', {
                 'task': '只回复 OK', 'model': MODEL, 'mode': 'reason', 'working_dir': work,
-                'unbound': True, 'request_id': str(uuid.uuid4()), 'timeout_seconds': 100,
-            })
-        if result.isError:
-            raise RuntimeError('agent-bridge 返回投递或执行错误')
-        receipt = result.structuredContent or {}
-        answer = receipt.get("answer")
-        if not (receipt.get("conversation_id") and isinstance(answer, str) and answer.strip() == "OK"):
-            raise RuntimeError('未取得可确认的 OK 回执')
+                'unbound': True, 'request_id': str(uuid.uuid4()), 'timeout_seconds': CLI_TIMEOUT,
+            }, read_timeout_seconds=timedelta(seconds=CLI_TIMEOUT + 30))
+    if result.isError:
+        detail = ' '.join(part.text for part in result.content if part.type == 'text')
+        raise RuntimeError('agent-bridge: ' + (detail.strip()[:1000] or '投递或执行错误'))
+    receipt = result.structuredContent or {}
+    answer = receipt.get("answer")
+    if not (receipt.get("conversation_id") and isinstance(answer, str) and answer.strip() == "OK"):
+        raise RuntimeError('未取得可确认的 OK 回执')
+
+
+def error_detail(exc):
+    if isinstance(exc, BaseExceptionGroup):
+        return ' / '.join(error_detail(child) for child in exc.exceptions)[:1500]
+    return str(exc) or type(exc).__name__
 
 
 def due_at(slot, row, last_ok):
@@ -171,8 +179,23 @@ def run(db, now=time.time, sleep=time.sleep, read=snapshot, send=None):
         else:
             send()
     except Exception as exc:
+        ended = now()
+        detail = error_detail(exc)
         db.execute('UPDATE runs SET status=?, detail=? WHERE slot=?',
-                   ('调用未确认', str(exc), slot))
+                   ('调用未确认', detail, slot))
+        # A missing reply and a newly active quota window can coexist. Only
+        # record a new window here if usage and its start time corroborate it.
+        for delay in (0, 15):
+            sleep(delay)
+            row = read()
+            if row and row.reset:
+                db.execute('UPDATE runs SET new_reset=? WHERE slot=?', (row.reset, slot))
+                if (row.remaining_percent is not None and row.remaining_percent < 100
+                        and int(sent) <= row.reset - WINDOW <= ended
+                        and confirmed(row, before, slot, sent, ended)):
+                    db.execute('UPDATE runs SET status=? WHERE slot=?', ('已观测到新额度窗口，调用未确认', slot))
+                    print('已观测到新额度窗口，调用未确认', stamp(row.reset), detail, flush=True)
+                    return 2
         raise
     received = now()
     db.execute('UPDATE runs SET status=?,ok=? WHERE slot=?', ('调用成功，刷新未核实', received, slot))
