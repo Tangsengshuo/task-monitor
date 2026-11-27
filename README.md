@@ -2,7 +2,7 @@
 author: Task Monitor contributors
 ---
 
-# Task Monitor v0.1.1
+# Task Monitor v0.1.2
 
 Task Monitor 是 Windows 桌面任务监视器。你可以从 Codex 把任务交给 Antigravity，在原会话接着工作，也可以从 Antigravity 派单给 Codex。托盘窗口按项目和会话归集任务，显示执行进度、模型回复和投递回执。
 
@@ -32,6 +32,16 @@ powershell -NoProfile -ExecutionPolicy Bypass -File .\install.ps1
 .\install.ps1 -MonitorOnly
 .\.venv\Scripts\pythonw.exe .\monitor_window.pyw --mock
 ```
+
+### 选装 MeoW 手机续办
+
+默认安装只准备监视器及所选桥接功能。需要手机续办时，可在上述安装命令加 `-WithMeow` 安装接收程序，也可以在已有安装的仓库目录单独执行：
+
+```powershell
+python install_meow.py --configure
+```
+
+这条命令安装接收程序，并在本机终端提示输入自己的昵称和 API Key（隐藏输入）。若已有独立维护的接收程序，会保留现有文件及账号设置。使用离线组件包时，解压后在含 `install_meow.py` 的目录执行同一命令。[接收程序源码](extras/meow-agent-reply/) · [v0.1.2 独立组件包](https://github.com/Tangsengshuo/task-monitor/releases/download/v0.1.2/meow-agent-reply-0.1.2.zip)
 
 ## 账户和权限
 

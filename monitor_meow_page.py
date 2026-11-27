@@ -761,7 +761,8 @@ class ReplyPage:
         return ordered[start : start + PAGE_SIZE]
 
     def _build_render_plan(self):
-        paragraphs = []
+        setup_hint = self.store.setup_hint() if self.store else ""
+        paragraphs = [(("phone_empty",), [(setup_hint, ())])] if setup_hint else []
         narrow = self._narrow
         avail = self._available_text_width()
         px = self.app._px
@@ -786,9 +787,9 @@ class ReplyPage:
             self.picker.state(["!disabled", "readonly"])
             title = self.names.get(self.thread, "Codex 聊天")
             self.picker.set(self._picker_label(self.thread, title))
-            self.toggle.state(["!disabled"])
             try:
                 enabled = bool(self.store.enabled(self.thread))
+                self.toggle.state(["disabled" if setup_hint and not enabled else "!disabled"])
                 self.on.set(enabled)
                 events = list(self.store.events(self.thread))
                 task = self.app._selected_task()
@@ -809,6 +810,7 @@ class ReplyPage:
                     avail,
                     time.localtime()[:3],
                     self.error,
+                    setup_hint,
                     events,
                 )
                 if inputs == self._display_inputs:

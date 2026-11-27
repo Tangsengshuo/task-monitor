@@ -55,7 +55,7 @@ def readonly(path):
 def invoke(action, event, home):
     script = home / "skills/meow-agent-reply/scripts/shared_receiver.py"
     if not script.is_file():
-        raise ValueError("当前用户未安装 MeoW 共享接收程序")
+        raise ValueError("尚未安装手机续办组件。请在仓库目录运行 python install_meow.py --configure。")
     if os.name == "nt":
         import ctypes
 
@@ -138,8 +138,20 @@ class ReplyStore:
         with closing(self.connect()) as db:
             return bool(db.execute("SELECT 1 FROM subscriptions WHERE thread=?", (thread,)).fetchone())
 
+    def setup_hint(self):
+        scripts = self.home / "skills/meow-agent-reply/scripts"
+        if not all((scripts / name).is_file() for name in ("shared_receiver.py", "meow_agent.py")):
+            return "手机续办为可选组件。需要时，请在仓库目录运行 python install_meow.py --configure。"
+        if (scripts / "meow_account.py").is_file() and not (Path(os.environ["LOCALAPPDATA"]) / "MeoW/reply-account.json").is_file():
+            return "接收程序已安装。请在本机终端运行 python install_meow.py --configure，配置自己的 MeoW 账号。"
+        return ""
+
     def switch(self, thread, enabled):
         thread = str(uuid.UUID(thread))
+        if enabled and self.call is invoke:
+            hint = self.setup_hint()
+            if hint:
+                raise ValueError(hint)
         if enabled and thread not in dict(self.chats()):
             raise ValueError("请选择存在且未归档的 Codex 聊天")
         with closing(self.connect()) as db, db:

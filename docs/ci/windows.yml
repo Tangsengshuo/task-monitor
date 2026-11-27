@@ -29,5 +29,7 @@ jobs:
           python configure_bridge.py --check --agy-config $cfg
       - name: Monitor tests
         run: python -m unittest discover -s . -p "test_monitor*.py" -v
+      - name: Optional MeoW receiver tests
+        run: python -m unittest discover -s tests -p "test_meow_shared_receiver.py" -v
       - name: Bridge tests
         run: python -m unittest discover -s bridge/router -p "test_*.py" -v

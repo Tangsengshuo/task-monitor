@@ -1,6 +1,7 @@
 [CmdletBinding()]
 param(
     [switch]$MonitorOnly,
+    [switch]$WithMeow,
     [string]$CodexConfig,
     [string]$AgyConfig,
     [string]$CodexBin,
@@ -60,6 +61,10 @@ if (!$MonitorOnly) {
             }
         }
     }
+}
+if ($WithMeow) {
+    & $python (Join-Path $PSScriptRoot 'install_meow.py')
+    if ($LASTEXITCODE) { exit $LASTEXITCODE }
 }
 if ($CreateShortcut) {
     $desktop = [Environment]::GetFolderPath('DesktopDirectory')

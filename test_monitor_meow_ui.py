@@ -35,6 +35,7 @@ class PhoneLayoutTests(unittest.TestCase):
             },
         ]
         store = Mock()
+        store.setup_hint.return_value = ""
         store.chats.return_value = [("chat-a", "同名项目"), ("chat-b", "同名项目")]
         store.events.side_effect = lambda thread: rows if thread == "chat-a" else []
         store.enabled.side_effect = lambda thread: thread == "chat-a"
@@ -110,6 +111,11 @@ class PhoneLayoutTests(unittest.TestCase):
                     page.sync_theme()
                     page.sync_theme()
                     configure.assert_not_called()
+                store.setup_hint.return_value = "手机续办为可选组件"
+                page.picker.current(1)
+                page.choose()
+                self.assertIn("可选组件", contents())
+                self.assertTrue(page.toggle.instate(["disabled"]))
                 store.switch.assert_not_called()
             finally:
                 win._shutdown()
