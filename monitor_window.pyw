@@ -1428,6 +1428,8 @@ class MonitorWindow:
             self._summary.tag_configure(key, foreground=paint.ink, font=self._detail_emphasis)
         if hasattr(self, '_chain_text'):
             self._sync_chain_theme()
+        if hasattr(self, '_phone'):
+            self._phone.sync_theme()
 
     def _sync_chain_theme(self):
         text = self._chain_text
