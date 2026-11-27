@@ -2,7 +2,7 @@
 author: Task Monitor contributors
 ---
 
-# Task Monitor v0.1.2
+# Task Monitor v0.1.3
 
 Task Monitor 是 Windows 桌面任务监视器。你可以从 Codex 把任务交给 Antigravity，在原会话接着工作，也可以从 Antigravity 派单给 Codex。托盘窗口按项目和会话归集任务，显示执行进度、模型回复和投递回执。
 

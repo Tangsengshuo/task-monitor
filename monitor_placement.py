@@ -47,6 +47,7 @@ class DesktopPlacement:
         self.topmost = False
         self.statusbar = False
         self.layout = DEFAULT_LAYOUT
+        self.wide_flipped = False
         self.glass = False
         self.glass_transparency = DEFAULT_TRANSPARENCY
         self.receipts_since = time.time()
@@ -72,6 +73,7 @@ class DesktopPlacement:
         if isinstance(data, dict):
             # 各设置项独立解析：旧文件缺 layout/glass 时保持默认，坏 bounds 不影响其它项。
             self.layout = normalize_layout(data.get('layout'))
+            self.wide_flipped = data.get('wide_flipped') is True
             self.glass = data.get('glass') is True
             self.glass_transparency = transparency_percent(data.get('glass_transparency'))
             days = data.get('activity_days')
@@ -156,7 +158,7 @@ class DesktopPlacement:
             return
         path = Path(self.path)
         data = dict(bounds=self.current(), locked=self.locked, topmost=self.topmost,
-                    statusbar=self.statusbar, layout=normalize_layout(self.layout),
+                    statusbar=self.statusbar, layout=normalize_layout(self.layout), wide_flipped=self.wide_flipped,
                     glass=bool(self.glass), glass_transparency=self.glass_transparency,
                     receipts_since=self.receipts_since, read_receipts=self.read_receipts,
                     card_prefs=self.card_prefs, activity_days=self.activity_days,

@@ -890,6 +890,8 @@ def build_tray_menu(pystray, post, menu_state):
 
     layout = pystray.Menu(item('宽屏', 'layout_wide', True, radio=True),
                           item('窄屏', 'layout_narrow', True, radio=True))
+    wide_order = pystray.Menu(item('标准（额度在左）', 'wide_standard', True, radio=True),
+                              item('翻转（额度在右）', 'wide_flipped', True, radio=True))
     appearance = pystray.Menu(item(GLASS_LABEL, 'glass', True),
                               pystray.MenuItem('磨砂透明度…', lambda *_: post('transparency'),
                                                enabled=lambda _: menu_state('glass')))
@@ -903,6 +905,7 @@ def build_tray_menu(pystray, post, menu_state):
                             item('显示底部状态栏', 'statusbar', True),
                             pystray.Menu.SEPARATOR,
                             pystray.MenuItem('布局', layout),
+                            pystray.MenuItem('宽屏布局', wide_order),
                             pystray.MenuItem('外观', appearance),
                             pystray.MenuItem('最近活跃时间', days),
                             pystray.MenuItem('至少显示项目数', minimum),
@@ -1591,22 +1594,23 @@ class MonitorWindow:
             self._initial_focus_done = True
             self._focus_detail()
 
-    def _apply_layout(self, initial=False):
+    def _apply_layout(self, initial=False, *, restore_bounds=True):
         wide = self._layout == 'wide'
         px = self._px
         root = self.root
         # The same list, notebook and quota canvases are moved in the grid.
-        # The left rail has fixed width; extra horizontal space goes to the reader.
-        root.columnconfigure(0, weight=int(not wide), minsize=px(126) if wide else 0)
-        root.columnconfigure(1, weight=int(wide))
+        flipped = wide and self._placement.wide_flipped
+        rail_col, body_col = (1, 0) if flipped else (0, 1)
+        root.columnconfigure(rail_col, weight=int(not wide), minsize=px(126) if wide else 0)
+        root.columnconfigure(body_col, weight=int(wide), minsize=0)
         root.rowconfigure(2, weight=0)
-        self._bar.grid(row=1, column=0, sticky='ew')
+        self._bar.grid(row=1, column=rail_col, sticky='ew')
         self._quota_strip.arrange(wide)
         if wide:
-            self._quota_strip.grid(row=2, column=0, rowspan=2, sticky='nsew',
-                                  padx=(px(6), px(3)), pady=(0, px(6)))
-            body = dict(row=1, column=1, rowspan=3, sticky='nsew',
-                        padx=(px(3), px(6)), pady=(px(6), px(6)))
+            self._quota_strip.grid(row=2, column=rail_col, rowspan=2, sticky='nsew',
+                                  padx=(px(3), px(6)) if flipped else (px(6), px(3)), pady=(0, px(6)))
+            body = dict(row=1, column=body_col, rowspan=3, sticky='nsew',
+                        padx=(px(6), px(3)) if flipped else (px(3), px(6)), pady=(px(6), px(6)))
         else:
             self._quota_strip.grid(row=2, column=0, rowspan=1, sticky='ew',
                                   padx=px(6), pady=(0, px(5)))
@@ -1621,13 +1625,13 @@ class MonitorWindow:
             self._statusbar.grid_remove()
 
         self._tree.set_max_columns(1 if wide else None)
-        self._paned.set_orientation(wide, minimum=self._layout_minimum())
+        self._paned.set_orientation(wide, minimum=self._layout_minimum(), flipped=flipped)
         minimum = (px(WIDE_MIN_WIDTH), px(460)) if wide else (MIN_WIDTH, MIN_HEIGHT)
         self._placement.minimum = minimum
         root.minsize(*minimum)
         if initial:
             self._place_window()
-        elif root.winfo_ismapped():
+        elif restore_bounds and root.winfo_ismapped():
             current = self._placement.current()
             rect = self._placement.layout_bounds.get(self._layout)
             if rect is None:
@@ -1893,6 +1897,7 @@ class MonitorWindow:
         return {'lock': self._placement.locked, 'toggle_top': self._topmost_value,
                 'all_history': self._all_history,
                 'statusbar': self._placement.statusbar, 'quota': self._quota_open,
+                'wide_standard': not self._placement.wide_flipped, 'wide_flipped': self._placement.wide_flipped,
                 'layout_wide': self._layout == 'wide', 'layout_narrow': self._layout != 'wide',
                 'glass': bool(self._placement.glass)}.get(action, False)
 
@@ -1937,6 +1942,14 @@ class MonitorWindow:
             self._phone.show()
         elif action == 'quota':
             self._toggle_quota()
+        elif action in ('wide_standard', 'wide_flipped'):
+            flipped = action == 'wide_flipped'
+            if flipped != self._placement.wide_flipped:
+                self._placement.wide_flipped = flipped
+                if self._layout == 'wide':
+                    self._remember_split()
+                    self._apply_layout(restore_bounds=False)
+                self._placement.save()
         elif action in ('layout_wide', 'layout_narrow'):
             self._set_layout(action.split('_', 1)[1])
         elif action == 'transparency':

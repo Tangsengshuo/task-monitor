@@ -657,6 +657,81 @@ class WindowTests(unittest.TestCase):
                 finally:
                     win._shutdown()
 
+    def test_wide_flip_keeps_content_widths_and_remembers_both_layouts(self):
+        import tkinter as tk
+        from types import SimpleNamespace
+
+        with tempfile.TemporaryDirectory() as folder:
+            path = Path(folder) / 'layout.json'
+            path.write_text(json.dumps({'layout': 'wide', 'bounds': [30, 40, 1120, 650]}))
+            options = {'mock': True, 'no_tray': True, 'placement_file': path}
+            for attempt in range(2):
+                root = tk.Tk()
+                win = self.ui['MonitorWindow'](root, self.ui['EmptyMockMonitor'], options)
+                root.after_cancel(win._poll_after)
+                try:
+                    root.update()
+                    split, quota = win._paned, win._quota_strip
+                    cards, details = split._first, split._second
+                    def widths():
+                        return tuple(w.winfo_width() for w in (quota, cards, details))
+
+                    if not attempt:
+                        self.assertTrue(win._menu_state('wide_standard'))
+                        win._apply_tasks(self.ui['normalize_snapshot']([dict(task(k), updated=time.time()) for k in ('a','b')]))
+                        win._tree.selection_set(win._tree.keys[1])
+                        win._on_tree_select()
+                        selected = win._selected_id
+                        win._notebook.select(2)
+                        root.update()
+                        standard = widths()
+                        self.assertLess(quota.winfo_rootx(), cards.winfo_rootx())
+                        self.assertLess(cards.winfo_rootx(), details.winfo_rootx())
+                        bounds = win._placement.current()
+                        win._toggle_quota()
+                        win._handle_ui_action('wide_flipped')
+                        root.update()
+                        self.assertEqual(win._quota_panel.winfo_rootx(), split.winfo_rootx())
+                        win._toggle_quota()
+                        root.update()
+                        self.assertEqual(widths(), standard)
+                        self.assertEqual(win._placement.current(), bounds)
+                        self.assertEqual(win._selected_id, selected)
+                        self.assertEqual(win._notebook.index('current'), 2)
+                        self.assertLess(details.winfo_rootx(), cards.winfo_rootx())
+                        self.assertLess(cards.winfo_rootx(), quota.winfo_rootx())
+                        split._begin(SimpleNamespace(x_root=150, y_root=100))
+                        split._motion(SimpleNamespace(x_root=120, y_root=100))
+                        split._release()
+                        root.update()
+                        flipped_widths = widths()
+                        self.assertEqual(flipped_widths[1], standard[1] + 30)
+                        win._handle_ui_action('wide_standard')
+                        root.update()
+                        self.assertEqual(widths(), flipped_widths)
+                        win._handle_ui_action('wide_flipped')
+                        root.update()
+                        win._handle_ui_action('layout_narrow')
+                        root.update()
+                        self.assertLess(cards.winfo_rooty(), details.winfo_rooty())
+                        span = split.winfo_height()
+                        split.sashpos(0, int(span * .37))
+                        win._remember_split()
+                        root.update()
+                        narrow_size = cards.winfo_height()
+                    else:
+                        self.assertTrue(win._menu_state('layout_narrow'))
+                        self.assertTrue(win._menu_state('wide_flipped'))
+                        self.assertEqual(cards.winfo_height(), narrow_size)
+                        win._handle_ui_action('layout_wide')
+                        root.update()
+                        self.assertEqual(win._placement.current(), bounds)
+                        self.assertLess(details.winfo_rootx(), cards.winfo_rootx())
+                        self.assertLess(cards.winfo_rootx(), quota.winfo_rootx())
+                        self.assertEqual(widths(), flipped_widths)
+                finally:
+                    win._shutdown()
+
     def test_switch_layout_with_open_quota_and_restore_preferences(self):
         import tkinter as tk
         from unittest.mock import patch

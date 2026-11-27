@@ -1111,6 +1111,7 @@ class SplitFrame(tk.Frame):
         self._hover_bg = _mix(background, UI_TEAL, .26)
         self._gap = thickness
         self._horizontal = False
+        self._flipped = False
         self._size = 0
         self._minimum = (1, 1)
         self._first = None
@@ -1133,9 +1134,10 @@ class SplitFrame(tk.Frame):
         self._first, self._second = first, second
         self._arrange()
 
-    def set_orientation(self, horizontal, minimum=(1, 1), size=None):
+    def set_orientation(self, horizontal, minimum=(1, 1), size=None, *, flipped=False):
         """切换分栏方向；``minimum`` 为 (第一栏最小, 第二栏最小) 像素。"""
         self._horizontal = bool(horizontal)
+        self._flipped = self._horizontal and flipped
         self._minimum = (max(1, int(minimum[0])), max(1, int(minimum[1])))
         if size:
             self._size = max(self._minimum[0], int(size))
@@ -1153,13 +1155,15 @@ class SplitFrame(tk.Frame):
         self._first.grid_propagate(False)
         gap = self._gap
         if self._horizontal:
+            # The saved size always belongs to the task list, on either side of the sash.
+            list_col, detail_col = (2, 0) if self._flipped else (0, 2)
             self._first.configure(width=self._size, height=1)
-            self._first.grid(row=0, column=0, sticky='ns')
+            self._first.grid(row=0, column=list_col, sticky='ns')
             self._sash.configure(width=gap, height=gap, cursor='sb_h_double_arrow')
             self._sash.grid(row=0, column=1, sticky='ns')
-            self._second.grid(row=0, column=2, sticky='nsew')
+            self._second.grid(row=0, column=detail_col, sticky='nsew')
             self.grid_rowconfigure(0, weight=1)
-            self.grid_columnconfigure(2, weight=1)
+            self.grid_columnconfigure(detail_col, weight=1)
         else:
             self._first.configure(width=1, height=self._size)
             self._first.grid(row=0, column=0, sticky='ew')
@@ -1197,7 +1201,7 @@ class SplitFrame(tk.Frame):
             return
         x0, y0, size = self._drag
         delta = event.x_root - x0 if self._horizontal else event.y_root - y0
-        self.sashpos(0, size + delta)
+        self.sashpos(0, size - delta if self._flipped else size + delta)
 
     def _release(self, _event=None):
         self._drag = None
