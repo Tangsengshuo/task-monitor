@@ -42,6 +42,13 @@ class History:
             # A process alias is useful only while that instance is running.
             saved = dict(row, id=key)
             saved.pop('live_process', None)
+            # The CLI journal can rotate before the host receipt disappears.
+            previous_turn = self.records.get(key, {}).get("agy_turn_id")
+            if previous_turn and not row.get("agy_turn_id") and row.get("target") == "antigravity_agent":
+                peer = row.get("verified_peer")
+                if not peer or previous_turn.startswith(f"agy/{peer}/"):
+                    saved["agy_turn_id"] = previous_turn
+                    row["agy_turn_id"] = previous_turn
             payload = json.dumps(saved, ensure_ascii=False, separators=(',', ':'))
             if self.encoded.get(key) != payload:
                 changed[key] = payload

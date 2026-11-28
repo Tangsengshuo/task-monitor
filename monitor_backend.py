@@ -10,6 +10,7 @@ from datetime import datetime, timedelta
 from pathlib import Path
 
 import monitor_archive
+import monitor_agy
 from monitor_peer_history import native_dsh_dispatch, attach_dsh_dispatches
 
 
@@ -198,12 +199,14 @@ def gemini_parent(path):
 
 
 def gemini_prompt(row):
-    content = row.get("content", "")
+    content = row.get("content")
+    if not isinstance(content, str):
+        return ""
     begin, sep, rest = content.partition("<USER_REQUEST>\n")
     return rest.rpartition("\n</USER_REQUEST>")[0].strip() if sep and not begin.strip() else ""
 
 
-def gemini_children(path, prompts, digests=frozenset()):
+def gemini_children(path, prompts=None, digests=frozenset()):
     """Read matching turns independently, retaining only one matching turn at a time."""
     children = []
     first = None
@@ -213,13 +216,18 @@ def gemini_children(path, prompts, digests=frozenset()):
             if first is not None:
                 children.append(gemini_turn(first, events))
             prompt = gemini_prompt(row)
-            match = prompt in prompts or (digests and hashlib.sha256(prompt.encode()).hexdigest() in digests)
+            match = (prompts is None or prompt in prompts or
+                     (digests and hashlib.sha256(prompt.encode()).hexdigest() in digests))
             first = row if match and prompt else None
             events = []
         elif first is not None:
             events.append(row)
     if first is not None:
         children.append(gemini_turn(first, events))
+    session = path.parents[2].name
+    for turn in children:
+        turn["session"] = session
+        turn["agy_turn_id"] = f"agy/{session}/{turn['step']}"
     return children
 
 
@@ -272,7 +280,14 @@ def gemini_turn(first, rows):
             pending.append((call, event))
         if r.get("content"):
             events.append(dict(time=when,text=r["content"]))
-    return dict(prompt=prompt, start=stamp(first.get("created_at")), model=model, cwd="", events=events, target=GEMINI,
+    start = stamp(first.get("created_at"))
+    last = rows[-1] if rows else first
+    updated = max(start, stamp(last.get("created_at")), max((e["time"] for e in events), default=0))
+    last_error = last.get("status") == "ERROR"
+    if last_error:
+        events.append(dict(time=updated, text="agy 记录了执行错误"))
+    return dict(prompt=prompt, start=start, step=first.get("step_index", first.get("created_at")),
+                updated=updated, last_error=last_error, model=model, cwd="", events=events, target=GEMINI,
                 reply_time=last_reply, reply_text=reply_text, written_files=list(edits))
 
 
@@ -324,6 +339,8 @@ def associate(tasks, children, now):
         matches = []
         for i in by_prompt.get((t["target"], t["prompt"].strip()), []):
             c = children[i]
+            if t.get("verified_peer") and c.get("session") and t["verified_peer"] != c["session"]:
+                continue
             deadline = t["end"] or t["started"] + max(1800, float(t["timeout"])) + 60
             if not t["started"]-1 <= c["start"] <= deadline+1:
                 continue
@@ -336,6 +353,8 @@ def associate(tasks, children, now):
         matches = possibilities[t["id"]]
         if len(matches) == 1 and owners[matches[0]] == 1:
             c = children[matches[0]]
+            if c.get("agy_turn_id"):
+                t["agy_turn_id"] = c["agy_turn_id"]
             t["reported_model"] = c["model"]
             t["events"] += [dict(time=c["start"],text="执行端会话已启动")] + c["events"]
             if c.get("reply_time"):
@@ -561,31 +580,41 @@ class Monitor:
             # selected a provisional process row before that receipt appeared.
             t["source_id"] = t["id"]
         self._live(tasks,now)
-        children = []
-        for target in (CODEX,GEMINI):
-            subset = [t for t in tasks if t["target"] == target]
-            if not subset:
-                continue
+        cli = self.home/".gemini/antigravity-cli"
+        try:
+            metadata = monitor_agy.session_metadata(cli)
+        except (sqlite3.Error, OSError) as error:
+            metadata = {}
+            self.warnings.append("agy 会话索引暂不可读："+str(error))
+        children, direct = [], []
+        for path in (cli/"brain").glob("*/.system_generated/logs/transcript_full.jsonl"):
+            try:
+                if path.stat().st_mtime < cutoff-86400:
+                    continue
+                turns = self._cached(path, gemini_children)
+                cwd, state = metadata.get(path.parents[2].name, ("", ""))
+                for turn in turns:
+                    children.append(dict(turn, cwd=cwd))
+                    if turn["updated"] >= cutoff:
+                        card = monitor_agy.task_card(turn, cwd, state, turn is turns[-1], now)
+                        if card:
+                            direct.append(card)
+            except OSError as error:
+                self.warnings.append("agy 执行记录暂不可读："+str(error))
+        subset = [t for t in tasks if t["target"] == CODEX]
+        if subset:
             prompts = frozenset(t["prompt"].strip() for t in subset)
-            if target == GEMINI:
-                directory = self.home/".gemini/antigravity-cli/brain"
-                files = directory.glob("*/.system_generated/logs/transcript_full.jsonl")
-                parse = gemini_children
-            else:
-                days = set()
-                for t in subset:
-                    day = datetime.fromtimestamp(t["started"])
-                    for offset in (-1,0,1):
-                        days.add((day+timedelta(days=offset)).strftime("%Y/%m/%d"))
-                files = (p for day in days for p in (self.codex_home/"sessions"/day).glob("*.jsonl"))
-                parse = codex_child
+            days = set()
+            for t in subset:
+                day = datetime.fromtimestamp(t["started"])
+                for offset in (-1,0,1):
+                    days.add((day+timedelta(days=offset)).strftime("%Y/%m/%d"))
+            files = (p for day in days for p in (self.codex_home/"sessions"/day).glob("*.jsonl"))
             for path in files:
                 try:
                     if path.stat().st_mtime >= cutoff-86400:
-                        child = self._cached(path,parse,(prompts,),prompts)
-                        if target == GEMINI:
-                            children.extend(child)
-                        elif child:
+                        child = self._cached(path,codex_child,(prompts,),prompts)
+                        if child:
                             children.append(child)
                 except OSError as error:
                     self.warnings.append("执行记录暂不可读："+str(error))
@@ -608,6 +637,7 @@ class Monitor:
                 attach_chains(tasks, cutoff)
             except (OSError, ValueError, ImportError, sqlite3.Error) as error:
                 self.warnings.append("DSH 记录暂不可读："+str(error))
+        tasks = monitor_agy.visible_tasks([*tasks, *direct])
         try:
             tasks = self.history.merge(tasks)
             self._backfill = False
@@ -627,4 +657,4 @@ class Monitor:
         except (sqlite3.Error, OSError, ValueError) as error:
             self.warnings.append("本地显示历史暂不可用："+str(error))
         attach_dsh_dispatches(tasks,dispatches)
-        return sorted(tasks,key=lambda t:t["started"],reverse=True)
+        return sorted(monitor_agy.visible_tasks(tasks),key=lambda t:t["started"],reverse=True)

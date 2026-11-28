@@ -2169,14 +2169,16 @@ class MonitorWindow:
                 continue
             pref = self._placement.card_prefs.get(task.source_id or key, {})
             style = _status_style(task.status)
-            if (task.status in ('已返回发起端', '发起端已答复') and task.result and task.receipt_time is not None
+            completed = (task.status in ('已返回发起端', '发起端已答复') or
+                         (task.direction == 'agy CLI' and task.status == '执行端已回复'))
+            if (completed and task.result and task.receipt_time is not None
                     and task.receipt_time >= self._placement.receipts_since
                     and (task.source_id or key) not in self._placement.read_receipts):
                 unread.add(key)
             title = pref.get('name') or ' '.join((task.title or '').split()) or '（无标题）'
             project = PureWindowsPath(task.cwd).name if task.cwd else ''
             if query and not any(query in (field or '').casefold() for field in
-                                 (project, task.cwd, title, task.title, task.requested_model, task.reported_model,
+                                 (task.direction, project, task.cwd, title, task.title, task.requested_model, task.reported_model,
                                   task.prompt, task.result)):
                 continue
             # 时间放在方向前：窄卡片截断时先省略方向尾部，时间始终可见。
@@ -2465,7 +2467,9 @@ class MonitorWindow:
         self._set_text(self._prompt_text, prompt)
 
         source = '回执'
-        if task.status == '发起端已答复':
+        if task.direction == 'agy CLI':
+            source = 'agy 执行端回复'
+        elif task.status == '发起端已答复':
             source = '发起端答复'
         elif task.receipt_error and task.result != task.receipt_error:
             source = '执行端回复' if task.status == '执行端已回复' else '执行记录'

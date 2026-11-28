@@ -6,6 +6,8 @@ author: Task Monitor contributors
 
 Task Monitor 是 Windows 桌面任务监视器。你可以从 Codex 把任务交给 Antigravity，在原会话接着工作，也可以从 Antigravity 派单给 Codex。托盘窗口按项目和会话归集任务，显示执行进度、模型回复和投递回执。
 
+在终端直接用 `agy` 派单也会自动显示。按 Ctrl+F 搜索「agy CLI」，可查看本机 CLI 已记录的任务和每轮回复。
+
 仓库自带 Python MCP 桥接和本地 CLI 执行器，可选接入 DSH。绑定到 Antigravity 桌面会话后可通过官方 Remote Control 网页投递。安装条件与账户配置见下文。
 
 ![任务分组与绑定页，使用合成会话和任务](docs/bindings-demo.png)
