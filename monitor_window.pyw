@@ -277,7 +277,7 @@ def _normalize_task(raw, index: int):
     return TaskRecord(
         id=task_id,
         source_id=_as_str(raw.get('source_id') or task_id),
-        direction=_as_str(raw.get('direction')),
+        direction='Gemini' if raw.get('target') == 'agy_cli' else _as_str(raw.get('direction')),
         title=_as_str(raw.get('title')),
         prompt=_as_str(raw.get('prompt')),
         requested_model=_as_str(raw.get('requested_model')),
@@ -2170,7 +2170,7 @@ class MonitorWindow:
             pref = self._placement.card_prefs.get(task.source_id or key, {})
             style = _status_style(task.status)
             completed = (task.status in ('已返回发起端', '发起端已答复') or
-                         (task.direction == 'agy CLI' and task.status == '执行端已回复'))
+                         (task.direction == 'Gemini' and task.status == '执行端已回复'))
             if (completed and task.result and task.receipt_time is not None
                     and task.receipt_time >= self._placement.receipts_since
                     and (task.source_id or key) not in self._placement.read_receipts):
@@ -2179,7 +2179,7 @@ class MonitorWindow:
             project = PureWindowsPath(task.cwd).name if task.cwd else ''
             if query and not any(query in (field or '').casefold() for field in
                                  (task.direction, project, task.cwd, title, task.title, task.requested_model, task.reported_model,
-                                  task.prompt, task.result)):
+                                  task.prompt, task.result, 'agy CLI' if task.direction == 'Gemini' else '')):
                 continue
             # 时间放在方向前：窄卡片截断时先省略方向尾部，时间始终可见。
             meta = '%s  ·  %s' % (_card_time(task, now), _direction_cell(task.direction))
@@ -2467,7 +2467,7 @@ class MonitorWindow:
         self._set_text(self._prompt_text, prompt)
 
         source = '回执'
-        if task.direction == 'agy CLI':
+        if task.direction == 'Gemini':
             source = 'agy 执行端回复'
         elif task.status == '发起端已答复':
             source = '发起端答复'
