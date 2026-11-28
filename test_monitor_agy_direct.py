@@ -89,6 +89,33 @@ class AgyDirectCase(unittest.TestCase):
 
 
 class DirectTurnTests(AgyDirectCase):
+    def test_source_chat_and_requested_model_before_reply(self):
+        now = time.time()
+        prompt = "Explain the supplied chart in three sentences."
+        first = user_input(prompt, 0, iso(now))
+        first["content"] += ("\n<USER_SETTINGS_CHANGE>\nThe user changed setting `Model Selection` "
+                             "from None to Gemini 4 Neon (High).\n</USER_SETTINGS_CHANGE>")
+        self.transcript(SESSION_A, [first])
+        path = self.home / ".codex/thread_history_1.sqlite"
+        path.parent.mkdir()
+        with closing(sqlite3.connect(path)) as db:
+            db.execute("CREATE TABLE thread_items(thread_id,turn_id,item_id,created_at_ms,"
+                       "started_at_ms,completed_at_ms,item_json,item_type,updated_at_ordinal)")
+            def dispatch(owner):
+                command = dict(command=f"agy --print '{prompt}'", status="completed")
+                db.execute("INSERT INTO thread_items VALUES(?,?,?,?,?,?,?,?,?)",
+                           (owner, "turn", owner, int((now-2)*1000), int((now-2)*1000),
+                            int((now+2)*1000), json.dumps(command), "commandExecution", 1))
+                db.commit()
+            dispatch(SESSION_A)
+            monitor = Monitor(self.home)
+            task, = monitor.snapshot()
+            self.assertEqual((task["direction"], task["caller_session"]), ("Codex → Gemini", SESSION_A))
+            self.assertEqual((task["reported_model"], task["requested_model"]), ("", "Gemini 4 Neon (High)"))
+            dispatch(SESSION_B)
+            ambiguous, = monitor.snapshot()
+            self.assertNotIn("caller_session", ambiguous)
+
     def test_identical_prompts_in_parallel_sessions_stay_separate(self):
         prompt = "整理这周的实验数据"
         base = time.time()

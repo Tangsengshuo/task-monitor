@@ -143,6 +143,10 @@ async def exercise(home, server):
         peer, receipt = await deliver(codex, "antigravity_agent", home, codex_thread_id=caller, include_receipt=True)
         if await deliver(codex, "antigravity_agent", home, codex_thread_id=caller) != peer:
             raise AssertionError("Gemini follow-up opened a new conversation")
+        second_caller = await deliver(gemini, "codex_agent", home, unbound=True)
+        second_peer = await deliver(codex, "antigravity_agent", home, codex_thread_id=second_caller)
+        if second_peer == peer or await deliver(codex, "antigravity_agent", home, codex_thread_id=second_caller) != second_peer:
+            raise AssertionError("Two Codex chats in the same project did not retain separate Gemini conversations")
         for _ in range(2):
             if await deliver(gemini, "codex_agent", home, source_session_id=peer) != caller:
                 raise AssertionError("Reverse delivery missed its original Codex chat")
@@ -172,7 +176,7 @@ async def exercise(home, server):
             jobs.append({"agent":"claude_agent","task":"Return the test value.","working_dir":str(home)})
         batch = await codex.call_tool("parallel_agents", {"jobs":jobs, "max_concurrency":2})
         text = batch.content[0].text
-        if batch.isError or "0 failed" not in text or text.count(ANSWER) != len(jobs):
+        if batch.isError or ", 0 reported error(s)." not in text.splitlines()[0] or text.count(ANSWER) != len(jobs):
             raise AssertionError("Parallel delivery failed: " + text[:1200])
         print("Verified parallel tools: " + ", ".join(j["agent"] for j in jobs))
         dsh_entry = {**codex_entry, "env":{**codex_entry["env"], "BRIDGE_CLIENT":"DSH"}}

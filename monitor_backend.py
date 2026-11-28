@@ -225,7 +225,10 @@ def gemini_children(path, prompts=None, digests=frozenset()):
     if first is not None:
         children.append(gemini_turn(first, events))
     session = path.parents[2].name
+    selected = ""
     for turn in children:
+        selected = turn["requested_model"] or selected
+        turn["requested_model"] = selected
         turn["session"] = session
         turn["agy_turn_id"] = f"agy/{session}/{turn['step']}"
     return children
@@ -286,7 +289,8 @@ def gemini_turn(first, rows):
     last_error = last.get("status") == "ERROR"
     if last_error:
         events.append(dict(time=updated, text="agy 记录了执行错误"))
-    return dict(prompt=prompt, start=start, step=first.get("step_index", first.get("created_at")),
+    return dict(prompt=prompt, start=start, requested_model=monitor_agy.requested_model(first),
+                step=first.get("step_index", first.get("created_at")),
                 updated=updated, last_error=last_error, model=model, cwd="", events=events, target=GEMINI,
                 reply_time=last_reply, reply_text=reply_text, written_files=list(edits))
 
@@ -414,6 +418,7 @@ class Monitor:
         self.turn_cache = {}
         self.calls = {}
         self.dsh_dispatches = {}
+        self.agy_commands = monitor_agy.CodexCommands()
         self.active = {}
         self.files = {}
         self.warnings = []
@@ -480,8 +485,11 @@ class Monitor:
             high = db.execute("SELECT coalesce(max(rowid),0) FROM thread_items").fetchone()[0]
             if high < self.anchor:
                 self.anchor, self.active, self.calls = 0, {}, {}
+                self.agy_commands = monitor_agy.CodexCommands()
                 self.turn_cache.clear()
                 self.dsh_dispatches.clear()
+            if "turn_id" in fields:
+                self.agy_commands.update(db, self.anchor, high)
             rows = db.execute(f"SELECT {columns} FROM thread_items WHERE rowid>? AND rowid<=? AND item_type='mcpToolCall' AND (json_extract(item_json,'$.server')='agent-bridge' OR (json_extract(item_json,'$.server')='deepseek-harness' AND json_extract(item_json,'$.tool') IN ('dsh_submit','dsh_followup')))",
                               (self.anchor,high)).fetchall()
             inserted = {(row[1], row[2]) for row in rows}
@@ -637,6 +645,7 @@ class Monitor:
                 attach_chains(tasks, cutoff)
             except (OSError, ValueError, ImportError, sqlite3.Error) as error:
                 self.warnings.append("DSH 记录暂不可读："+str(error))
+        self.agy_commands.attach(direct, now)
         tasks = monitor_agy.visible_tasks([*tasks, *direct])
         try:
             tasks = self.history.merge(tasks)

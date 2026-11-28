@@ -85,7 +85,8 @@ class GroupLayoutTests(unittest.TestCase):
         values = self.texts()
         self.assertIn('主聊天', values)
         self.assertTrue(any('3 轮' in value for value in values))
-        self.assertEqual(values.count('m'), 1)  # 仅独立任务显示模型
+        self.assertEqual(values.count('m'), 2)  # 独立任务和折叠聊天都显示模型
+        self.assertIn('Codex → Gemini', values)
         self.assertNotIn('第三轮', values)
         self.assertEqual(self.cards.key_at(30, 12), 'new')
         self.click_slot(0)
@@ -249,7 +250,7 @@ class GroupLayoutTests(unittest.TestCase):
         self.assertTrue(any('失败' in value for value in self.texts()))
         self.assertEqual(self.texts().count('第三轮'), 1)
         first_line = next(i for i in self.cards.find_all() if self.cards.type(i)=='text'
-                          and self.cards.itemcget(i,'text').startswith('第 3 轮 · Gemini'))
+                          and self.cards.itemcget(i,'text').startswith('第 3 轮 · Codex → Gemini'))
         title = next(i for i in self.cards.find_all() if self.cards.type(i)=='text'
                      and self.cards.itemcget(i,'text')=='第三轮')
         self.assertLessEqual(self.cards.bbox(first_line)[3], self.cards.bbox(title)[1])

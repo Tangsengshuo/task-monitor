@@ -146,7 +146,7 @@ class TaskRecord:
         'id', 'direction', 'title', 'prompt', 'requested_model',
         'reported_model', 'status', 'activity', 'result', 'receipt_error',
         'started', 'updated', 'events', 'source_id', 'receipt_time', 'cwd', 'host_messages', 'parent_id', 'codex_chat', 'dispatched_at',
-        'caller_session', 'receipt_peer', 'delivery_id', 'turn_id',
+        'caller_session', 'receipt_peer', 'delivery_id', 'turn_id', 'direct_agy',
     )
 
     def __init__(self, **kw):
@@ -277,7 +277,8 @@ def _normalize_task(raw, index: int):
     return TaskRecord(
         id=task_id,
         source_id=_as_str(raw.get('source_id') or task_id),
-        direction='Gemini' if raw.get('target') == 'agy_cli' else _as_str(raw.get('direction')),
+        direct_agy=raw.get('target') == 'agy_cli',
+        direction='Gemini' if raw.get('direction') == 'agy CLI' else _as_str(raw.get('direction')),
         title=_as_str(raw.get('title')),
         prompt=_as_str(raw.get('prompt')),
         requested_model=_as_str(raw.get('requested_model')),
@@ -294,7 +295,7 @@ def _normalize_task(raw, index: int):
         dispatched_at=_as_time(raw.get('dispatched_at')) or _as_time(raw.get('started')),
         turn_id=_as_str(raw.get('turn_id')),
         caller_session=_as_str(raw.get('caller_session')),
-        receipt_peer=_as_str(raw.get('verified_peer') or (raw.get('child_id') if raw.get('target')=='dsh_agent' else '')),
+        receipt_peer=_as_str(raw.get('verified_peer') or (raw.get('child_id') if raw.get('target') in ('dsh_agent', 'agy_cli') else '')),
         delivery_id=_as_str(raw.get('delivery_id')),
         receipt_time=_as_time(raw.get('host_answer_at')) or _as_time(raw.get('end')) or _as_time(raw.get('updated')),
         cwd=_as_str(raw.get('cwd')),
@@ -2170,7 +2171,7 @@ class MonitorWindow:
             pref = self._placement.card_prefs.get(task.source_id or key, {})
             style = _status_style(task.status)
             completed = (task.status in ('已返回发起端', '发起端已答复') or
-                         (task.direction == 'Gemini' and task.status == '执行端已回复'))
+                         (task.direct_agy and task.status == '执行端已回复'))
             if (completed and task.result and task.receipt_time is not None
                     and task.receipt_time >= self._placement.receipts_since
                     and (task.source_id or key) not in self._placement.read_receipts):
@@ -2179,12 +2180,13 @@ class MonitorWindow:
             project = PureWindowsPath(task.cwd).name if task.cwd else ''
             if query and not any(query in (field or '').casefold() for field in
                                  (task.direction, project, task.cwd, title, task.title, task.requested_model, task.reported_model,
-                                  task.prompt, task.result, 'agy CLI' if task.direction == 'Gemini' else '')):
+                                  task.prompt, task.result, 'agy CLI' if task.direct_agy else '')):
                 continue
             # 时间放在方向前：窄卡片截断时先省略方向尾部，时间始终可见。
             meta = '%s  ·  %s' % (_card_time(task, now), _direction_cell(task.direction))
             cards[key] = (task.status or '—', meta, ('★ ' if key in pinned else '') + title,
-                          task.reported_model or '模型未报告', style, project)
+                          task.reported_model or ('指定 · ' + task.requested_model if task.requested_model else '模型未报告'),
+                          style, project)
         self._hidden_visible = bool(hidden_count or self._show_hidden)
         if self._hidden_visible:
             self._hidden_switch.configure(text='返回列表' if self._show_hidden else f'已收起 {hidden_count}')
@@ -2467,7 +2469,7 @@ class MonitorWindow:
         self._set_text(self._prompt_text, prompt)
 
         source = '回执'
-        if task.direction == 'Gemini':
+        if task.direct_agy:
             source = 'agy 执行端回复'
         elif task.status == '发起端已答复':
             source = '发起端答复'

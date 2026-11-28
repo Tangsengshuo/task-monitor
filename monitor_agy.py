@@ -2,10 +2,77 @@
 from contextlib import closing
 import json
 from pathlib import Path
+import re
 import sqlite3
 import tempfile
 from urllib.parse import urlsplit
 from urllib.request import url2pathname
+
+
+def requested_model(first):
+    # Read CLI-generated settings only, never a model name in the user's prompt.
+    _, end, metadata = (first.get("content") or "").rpartition("\n</USER_REQUEST>")
+    if end:
+        change = re.search(r"<USER_SETTINGS_CHANGE>\s*The user changed setting `Model Selection` from "
+                           r"[^\n]+? to ([^\r\n<>]{1,100}?)\.(?:\s|</)", metadata)
+        if change:
+            return change[1]
+    return ""
+
+
+class CodexCommands:
+    """Correlate CLI inputs with an overlapping Codex command containing the request."""
+
+    def __init__(self):
+        self.commands = {}
+        self.pending = set()
+
+    def update(self, db, low, high):
+        columns = "rowid,thread_id,turn_id,created_at_ms,started_at_ms,completed_at_ms,item_json"
+        query = f"SELECT {columns} FROM thread_items WHERE item_type='commandExecution' AND "
+        rows = db.execute(query + "rowid>? AND rowid<=? AND json_extract(item_json,'$.command') LIKE '%agy%'",
+                          (low, high)).fetchall()
+        for key in tuple(self.pending):
+            rows.extend(db.execute(query + "rowid=?", (key,)))
+        for key, thread, turn, created, started, ended, raw in rows:
+            item = json.loads(raw)
+            cmd = item.get("command") or ""
+            if not (re.search(r"(?i)\bagy(?:\.exe|\.cmd)?\b", cmd) and
+                    re.search(r"(?i)(?:--print\b|--prompt\b|(?<!\w)-p\b|--input-format\b)", cmd)):
+                continue
+            start = (started or created)/1000
+            running = item.get("status") in ("inProgress", "running")
+            end = ended/1000 if ended else None
+            if end is None and not running:
+                end = start + (item.get("durationMs") or 0)/1000
+            self.commands[key] = (thread, turn, start, end, " ".join(cmd.split()))
+            if end is not None:
+                self.pending.discard(key)
+            else:
+                self.pending.add(key)
+
+    def attach(self, cards, now):
+        for row in cards:
+            prompt = " ".join(row["prompt"].removeprefix("/plan ").split())
+            if not prompt:
+                continue
+            # Dynamic commands often append a file or other inputs to a literal brief.
+            literal = prompt[:120]
+            matches = set()
+            for thread, turn, start, end, cmd in self.commands.values():
+                if not start-1 <= row["started"] <= (end if end is not None else now)+1:
+                    continue
+                if literal not in cmd:
+                    continue
+                if len(literal) < 16 and not re.search(
+                        r"(?:--print|--prompt|-p)(?:\s+|=)[\"']*" + re.escape(literal) + r"(?=[\"'\s]|$)", cmd):
+                    continue
+                matches.add((thread, turn))
+            owners = {thread for thread, _ in matches}
+            if len(owners) == 1:
+                row.update(caller_session=owners.pop(), direction="Codex → Gemini")
+                if len(matches) == 1:
+                    row["turn_id"] = next(iter(matches))[1]
 
 
 def session_metadata(root):
@@ -56,7 +123,7 @@ def task_card(turn, cwd, session_state, last_turn, now):
     events = [dict(time=started, text="agy 收到任务"), *turn["events"]]
     return dict(id=turn["agy_turn_id"], direction="agy CLI", target="agy_cli",
                 child_id=turn["session"], prompt=prompt, title=" ".join(prompt.split())[:90],
-                cwd=cwd, reported_model=turn["model"], requested_model="", result=turn["reply_text"],
+                cwd=cwd, reported_model=turn["model"], requested_model=turn.get("requested_model", ""), result=turn["reply_text"],
                 started=started, updated=updated, end=end, status=status, activity=activity, events=events)
 
 

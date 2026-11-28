@@ -168,7 +168,7 @@ class TaskCards(tk.Canvas):
         self.strong = tkfont.Font(self, font=strong)
         self.status_strong = tkfont.Font(self, font=(normal[0], normal[1], 'bold'))
         self.pitch = self.normal.metrics('linespace') * 2 + self.strong.metrics('linespace') * 2 + px(31)
-        self.header_pitch = self.strong.metrics('linespace') + px(25)
+        self.header_pitch = self.strong.metrics('linespace') + 2 * self.normal.metrics('linespace') + px(24)
         self._row_edges = [0]
         self.gap = px(7)
         self.pad_x = px(5)
@@ -600,8 +600,7 @@ class TaskCards(tk.Canvas):
             status_w = st_font.measure(status_text)
             if round_no is not None:
                 clock, separator, route = direction.partition('  ·  ')
-                target = (route if separator else clock).split('→')[-1].strip()
-                number = f'第 {round_no} 轮 · {target}'
+                number = f'第 {round_no} 轮 · {route if separator else clock}'
                 status_cap = max(1, title_width - self.status_strong.measure(number) - px(12))
                 status_text = fit_text(st_font, status_text, status_cap)
                 status_w = st_font.measure(status_text)
@@ -639,7 +638,7 @@ class TaskCards(tk.Canvas):
         px = self.px
         x, y, right, bottom, col = self._slot(index)
         members = self.groups[gid]
-        project = self.records[members[-1]][5]
+        _, direction, _, model, _, project = self.records[members[-1]]
         title = self.group_titles.get(gid) or f'{project or "Codex"} · 聊天 {str(gid)[-6:]}'
         expanded = self._expanded_now(gid)
         if not expanded:
@@ -663,8 +662,16 @@ class TaskCards(tk.Canvas):
                              fill=self.palette['unread'].ink, outline='', tags=('art', 'unread'))
             left += px(12)
         title_width = max(1, count_right - self.status_strong.measure(count) - px(10) - left)
-        self.create_text(left, cy, text=fit_text(self.strong, title, title_width),
-                         font=self.strong, anchor='w', fill=self.foreground, tags='art')
+        top = y + px(4)
+        self.create_text(left, top, text=fit_text(self.strong, title, title_width),
+                         font=self.strong, anchor='nw', fill=self.foreground, tags='art')
+        top += self.strong.metrics('linespace') + px(1)
+        route = direction.partition('  ·  ')[2] or direction
+        self.create_text(left, top, text=fit_text(self.normal, route, title_width),
+                         font=self.normal, anchor='nw', fill=self.meta_ink, tags='art')
+        top += self.normal.metrics('linespace')
+        self.create_text(left, top, text=fit_text(self.normal, model, right - left - px(9)),
+                         font=self.normal, anchor='nw', fill=self.model_ink, tags='art')
         if focused:
             self._brackets(x, y, right, bottom, px(4))
 
