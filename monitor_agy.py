@@ -1,6 +1,7 @@
 """Task cards for turns recorded locally by the Antigravity CLI."""
 from contextlib import closing
 import json
+import os
 from pathlib import Path
 import re
 import sqlite3
@@ -103,8 +104,10 @@ def task_card(turn, cwd, session_state, last_turn, now):
     prompt = turn["prompt"]
     # The monitor's own scheduled quota probe also writes a CLI transcript.
     folder = Path(cwd)
-    if (prompt == "只回复 OK" and folder.name.startswith("agy-quota-")
-            and folder.parent == Path(tempfile.gettempdir())):
+    local = os.environ.get("LOCALAPPDATA")
+    if prompt == "只回复 OK" and (
+            (local and folder == Path(local) / "AntigravityQuotaTrigger/workspace") or
+            (folder.name.startswith("agy-quota-") and folder.parent == Path(tempfile.gettempdir()))):
         return None
     end = turn["reply_time"]
     activity = "agy 已记录请求，等待执行结果"

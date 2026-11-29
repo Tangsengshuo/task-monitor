@@ -5,13 +5,14 @@ __author__ = 'Task Monitor contributors'
 from contextlib import closing
 from datetime import datetime
 from pathlib import Path
+import subprocess
 from tempfile import TemporaryDirectory
 import unittest
 from types import SimpleNamespace
 from unittest.mock import AsyncMock, MagicMock, Mock, patch
 
 from agy_quota_trigger import BEIJING, WINDOW, bridge, confirmed, open_db, run
-from monitor_quota import Bucket
+from monitor_quota import AgyAccessError, Bucket, load_agy
 
 
 class MorningQuotaTest(unittest.TestCase):
@@ -20,6 +21,29 @@ class MorningQuotaTest(unittest.TestCase):
     ok = slot + 22.75
     old_reset = slot + WINDOW + 8
     new_reset = old_reset + 11
+
+    def test_explicit_region_denial_is_preserved_from_nonzero_cli_exit(self):
+        result = subprocess.CompletedProcess([], 1, stdout=b'{"status":"ERROR","error":"Eligibility check failed: '
+            b'Your current account is not eligible for Antigravity, because it is not currently available in your location."}')
+        with patch('monitor_quota.executable', return_value='agy'), patch('monitor_quota.subprocess.run', return_value=result):
+            with self.assertRaisesRegex(AgyAccessError, '当前地区不受支持'):
+                load_agy('usage')
+
+    def test_unsent_denial_can_recover_without_repeating_a_sent_request(self):
+        now = lambda: self.sent
+        before = Bucket('Gemini', '5 小时', '90%', self.slot + WINDOW, remaining_percent=90)
+        unavailable = Mock(side_effect=AgyAccessError('地区不可用'))
+        send = Mock()
+        with TemporaryDirectory() as tmp, closing(open_db(Path(tmp))) as db:
+            with self.assertRaises(AgyAccessError):
+                run(db, now=now, read=unavailable, send=send)
+            send.assert_not_called()
+            self.assertEqual(db.execute('SELECT status,sent,detail FROM runs').fetchone(),
+                             ('服务拒绝，未投递', None, '地区不可用'))
+            for _ in range(2):
+                self.assertEqual(run(db, now=now, sleep=lambda _: None, read=lambda: before, send=send), 0)
+            send.assert_called_once()
+            self.assertIsNone(db.execute('SELECT detail FROM runs').fetchone()[0])
 
     def replay(self, reset, delayed=False):
         # The quota query finishes later than the model call.
@@ -96,8 +120,11 @@ class BridgeDeadlineTest(unittest.IsolatedAsyncioTestCase):
         streams.__aenter__.return_value = (None, None)
         context = MagicMock()
         context.__aenter__.return_value = session
-        with (patch('agy_quota_trigger.bridge_config', return_value={'command':'fixture'}),
+        with (TemporaryDirectory() as tmp, patch('agy_quota_trigger.DATA', Path(tmp)),
+              patch('agy_quota_trigger.bridge_config', return_value={'command':'fixture'}),
               patch('agy_quota_trigger.stdio_client', return_value=streams),
               patch('agy_quota_trigger.ClientSession', return_value=context)):
             await bridge()
+            self.assertEqual(session.call_tool.await_args.args[1]['working_dir'], str(Path(tmp) / 'workspace'))
+            self.assertTrue((Path(tmp) / 'workspace').is_dir())
         session.call_tool.assert_awaited_once()

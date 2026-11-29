@@ -168,11 +168,24 @@ def load_codex():
             reader.join(timeout=1)
 
 
+class AgyAccessError(RuntimeError):
+    """The subscription client explicitly refused the current account or location."""
+
+
 def load_agy(command):
     result = subprocess.run([executable('agy'), '-p', '/' + command, '--output-format', 'json'],
                             stdin=subprocess.DEVNULL, stdout=subprocess.PIPE, stderr=subprocess.DEVNULL,
-                            check=True, timeout=25, creationflags=HIDDEN)
-    packet = json.loads(result.stdout)
+                            timeout=25, creationflags=HIDDEN)
+    try:
+        packet = json.loads(result.stdout)
+    except (ValueError, UnicodeError):
+        result.check_returncode()
+        raise
+    detail = str(packet.get('error') or '').casefold()
+    if 'eligibility check failed' in detail and 'not eligible' in detail:
+        reason = '当前地区不受支持' if 'not currently available in your location' in detail else '当前账号不具备使用资格'
+        raise AgyAccessError('Antigravity 拒绝访问：' + reason)
+    result.check_returncode()
     reply = packet.get('command') or {}
     if packet.get('status') != 'SUCCESS' or reply.get('name') != command:
         raise ValueError('客户端未返回额度')

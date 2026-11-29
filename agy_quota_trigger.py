@@ -11,7 +11,6 @@ import os
 from pathlib import Path
 import sqlite3
 import sys
-import tempfile
 import time
 import tomllib
 import uuid
@@ -19,7 +18,7 @@ import uuid
 from mcp import ClientSession, StdioServerParameters
 from mcp.client.stdio import stdio_client
 
-from monitor_quota import load_agy
+from monitor_quota import AgyAccessError, load_agy
 
 
 BEIJING = timezone(timedelta(hours=8))
@@ -49,6 +48,8 @@ def quota():
 def snapshot():
     try:
         return quota()
+    except AgyAccessError:
+        raise
     except Exception as exc:
         print('额度读取失败', type(exc).__name__, flush=True)
         return None
@@ -81,11 +82,13 @@ async def bridge(check=False):
             if 'antigravity_agent' not in names:
                 raise RuntimeError('缺少 antigravity_agent')
             return
-        with tempfile.TemporaryDirectory(prefix='agy-quota-') as work:
-            result = await client.call_tool('antigravity_agent', {
-                'task': '只回复 OK', 'model': MODEL, 'mode': 'reason', 'working_dir': work,
-                'unbound': True, 'request_id': str(uuid.uuid4()), 'timeout_seconds': CLI_TIMEOUT,
-            }, read_timeout_seconds=timedelta(seconds=CLI_TIMEOUT + 30))
+        # CLI background processes on Windows can retain the working directory after a reply.
+        work = DATA / 'workspace'
+        work.mkdir(parents=True, exist_ok=True)
+        result = await client.call_tool('antigravity_agent', {
+            'task': '只回复 OK', 'model': MODEL, 'mode': 'reason', 'working_dir': str(work),
+            'unbound': True, 'request_id': str(uuid.uuid4()), 'timeout_seconds': CLI_TIMEOUT,
+        }, read_timeout_seconds=timedelta(seconds=CLI_TIMEOUT + 30))
     if result.isError:
         detail = ' '.join(part.text for part in result.content if part.type == 'text')
         raise RuntimeError('agent-bridge: ' + (detail.strip()[:1000] or '投递或执行错误'))
@@ -140,10 +143,19 @@ def run(db, now=time.time, sleep=time.sleep, read=snapshot, send=None):
     slot, end = slot_bounds(now())
     existing = db.execute('SELECT status, sent FROM runs WHERE slot=?', (slot,)).fetchone()
     # Earlier versions recorded an open window without sending the scheduled request.
-    if existing and existing != ('窗口已开启', None):
+    if existing and existing not in (('窗口已开启', None), ('服务拒绝，未投递', None)):
         print(stamp(slot), existing[0])
         return 0 if existing[0] in ('刷新已核实', '窗口已开启，调用成功') else 2
-    before = read()
+    def preflight():
+        try:
+            return read()
+        except AgyAccessError as exc:
+            db.execute('''INSERT INTO runs(slot,status,detail) VALUES(?,?,?)
+                          ON CONFLICT(slot) DO UPDATE SET status=excluded.status, detail=excluded.detail
+                          WHERE runs.sent IS NULL''', (slot, '服务拒绝，未投递', str(exc)))
+            raise
+
+    before = preflight()
     if before and before.remaining == '停用':
         raise RuntimeError('Gemini 5 小时额度已停用')
     last_ok = db.execute('SELECT max(ok) FROM runs WHERE slot < ?', (slot,)).fetchone()[0]
@@ -154,7 +166,7 @@ def run(db, now=time.time, sleep=time.sleep, read=snapshot, send=None):
     if due > now():
         print('预计触发', stamp(due), flush=True)
         sleep(max(0, due - now()))
-        latest = read()
+        latest = preflight()
         if latest is not None:
             before = latest
     sent = now()
@@ -168,8 +180,8 @@ def run(db, now=time.time, sleep=time.sleep, read=snapshot, send=None):
     # delivery outcome must never cause a second model call for the same slot.
     claim = db.execute('''INSERT INTO runs(slot,status,sent,old_reset) VALUES(?,?,?,?)
                        ON CONFLICT(slot) DO UPDATE SET status=excluded.status, sent=excluded.sent,
-                           old_reset=excluded.old_reset
-                       WHERE runs.status='窗口已开启' AND runs.sent IS NULL''',
+                           old_reset=excluded.old_reset, detail=NULL
+                       WHERE runs.status IN ('窗口已开启','服务拒绝，未投递') AND runs.sent IS NULL''',
                        (slot, '已开始投递', sent, before.reset if before else None))
     if not claim.rowcount:
         return 0
@@ -187,7 +199,11 @@ def run(db, now=time.time, sleep=time.sleep, read=snapshot, send=None):
         # record a new window here if usage and its start time corroborate it.
         for delay in (0, 15):
             sleep(delay)
-            row = read()
+            try:
+                row = read()
+            except AgyAccessError as access:
+                print(str(access), flush=True)
+                break
             if row and row.reset:
                 db.execute('UPDATE runs SET new_reset=? WHERE slot=?', (row.reset, slot))
                 if (row.remaining_percent is not None and row.remaining_percent < 100
@@ -202,7 +218,12 @@ def run(db, now=time.time, sleep=time.sleep, read=snapshot, send=None):
     last_reset = None
     for delay in (0, 5, 15, 30):
         sleep(delay)
-        row = read()
+        try:
+            row = read()
+        except AgyAccessError as exc:
+            db.execute('UPDATE runs SET detail=? WHERE slot=?', (str(exc), slot))
+            print(str(exc), flush=True)
+            break
         if row and row.reset:
             last_reset = row.reset
             db.execute('UPDATE runs SET new_reset=? WHERE slot=?', (row.reset, slot))
@@ -254,4 +275,8 @@ if __name__ == '__main__':
     if sys.stdout is None or sys.stderr is None:
         DATA.mkdir(parents=True, exist_ok=True)
         sys.stdout = sys.stderr = (DATA / 'trigger.log').open('a', encoding='utf-8', buffering=1)
-    sys.exit(main())
+    try:
+        sys.exit(main())
+    except AgyAccessError as exc:
+        print(str(exc), file=sys.stderr, flush=True)
+        sys.exit(3)
