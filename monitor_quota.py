@@ -173,9 +173,11 @@ class AgyAccessError(RuntimeError):
 
 
 def load_agy(command):
+    # On Windows the CLI's self-updater opens a separate terminal during background polls.
+    env = {**os.environ, 'AGY_CLI_DISABLE_AUTO_UPDATE': 'true'} if os.name == 'nt' else None
     result = subprocess.run([executable('agy'), '-p', '/' + command, '--output-format', 'json'],
                             stdin=subprocess.DEVNULL, stdout=subprocess.PIPE, stderr=subprocess.DEVNULL,
-                            timeout=25, creationflags=HIDDEN)
+                            timeout=25, creationflags=HIDDEN, env=env)
     try:
         packet = json.loads(result.stdout)
     except (ValueError, UnicodeError):
