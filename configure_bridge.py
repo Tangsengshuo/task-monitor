@@ -106,6 +106,8 @@ async def probe(entry, client):
         names = {tool.name for tool in (await session.list_tools()).tools}
         required = {"codex_agent", "antigravity_agent", "antigravity_binding", "antigravity_handoff",
                     "dsh_agent", "dsh_result", "peer_binding", "list_agents", "parallel_agents", "claude_agent"}
+        if client == "Gemini":
+            required.add("codex_result")
         if not required <= names:
             raise RuntimeError(f"{client}: missing {sorted(required - names)}")
         result = await session.call_tool("list_agents", {"probe":"installed"})

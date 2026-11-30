@@ -71,6 +71,8 @@ def outgoing(cutoff):
         if db.execute("SELECT 1 FROM sqlite_master WHERE name='imported_deliveries'").fetchone():
             legacy = {r[0] for r in db.execute("SELECT id FROM imported_deliveries")}
         models={i:(req,rep) for i,req,rep in db.execute("SELECT m.id,m.requested,m.reported FROM send_models m JOIN sends s ON m.id=s.id WHERE s.started>=?",(cutoff,))} if db.execute("SELECT 1 FROM sqlite_master WHERE name='send_models'").fetchone() else {}
+        jobs = dict(db.execute("SELECT j.id,j.collected FROM codex_jobs j JOIN sends s ON s.id=j.id WHERE s.started>=? OR s.ended>=?",
+                               (cutoff,cutoff))) if db.execute("SELECT 1 FROM sqlite_master WHERE name='codex_jobs'").fetchone() else {}
     tasks=[]
     for r in records:
         dest=r["dest"]
@@ -80,10 +82,12 @@ def outgoing(cutoff):
                     (Path.home()/".gemini/antigravity-cli/conversations"/(r["sid"]+".db")).is_file()):
                 continue
         status={"complete":"已返回发起端","rejected":"失败","pending":"等待回执","unconfirmed":"回执待核对"}.get(r["state"],"状态待确认")
+        if jobs.get(r["id"]) == 0 and r["state"] == "complete":
+            status = "执行端已回复"
         events=[dict(time=r["started"],text=r["source"]+" 发起派单")]
         if r["ended"]:events.append(dict(time=r["ended"],text=status))
         tasks.append(dict(id="peer/"+r["id"],source_id="peer/"+r["id"],direction=r["source"]+" → "+dest,
-            delivery_id=r["id"], caller_session=r["sid"], prompt=r["prompt"],title=" ".join(r["prompt"].split())[:90],requested_model=models.get(r["id"],("",""))[0] or "",reported_model=models.get(r["id"],("",""))[1] or "",
+            delivery_id=r["id"], background_codex=r["id"] in jobs, caller_session=r["sid"], prompt=r["prompt"],title=" ".join(r["prompt"].split())[:90],requested_model=models.get(r["id"],("",""))[0] or "",reported_model=models.get(r["id"],("",""))[1] or "",
             started=r["started"],updated=r["ended"] or r["started"],end=r["ended"] or 0,status=status,activity=status,
             events=events,result=r["answer"] or "",target="codex_agent" if dest=="Codex" else "antigravity_agent",
             cwd=r["cwd"],index=0,parallel=False,timeout=300,child_id=r["peer"] or ""))

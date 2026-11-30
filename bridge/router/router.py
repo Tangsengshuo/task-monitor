@@ -19,6 +19,7 @@ from mcp.server.stdio import stdio_server
 import routes
 import executor
 import agent_jobs
+import codex_delivery
 import desktop
 import handoff
 
@@ -130,6 +131,13 @@ async def list_tools():
                 chat_only={"type":"boolean","description":"Explicitly allow a desktop chat with no project folder."})
         if t.name in ("codex_agent","antigravity_agent"):
             t.inputSchema["properties"].update(source_session_id=caller["source_session_id"],unbound={"type":"boolean"},request_id=STRING)
+        if t.name == "codex_agent" and SOURCE == "Gemini":
+            t.description += " Bound tasks continue in the background. An accepted receipt is not a final answer. Read codex_result with the delivery_id and the same source_session_id until complete; never resend the task to poll."
+            t.inputSchema["properties"]["timeout_seconds"]["description"] = "For bound tasks, maximum initial reply wait (up to 15s)."
+            t.inputSchema["properties"]["execution_timeout_seconds"] = {"type":"number","description":"Bound Codex execution budget in seconds, default and maximum 1800."}
+    if SOURCE == "Gemini":
+        items.append(spec("codex_result","Read an existing Codex delivery from this Gemini chat. Poll until complete; do not dispatch another task.",
+                          {**caller,"delivery_id":STRING},["delivery_id"]))
     return items+[
       spec("antigravity_handoff","Persistent, local desktop/CLI handoff. Codex: link one named same-project desktop chat, changes pages its visible history, receipts reads verified CLI turns, unlink stops syncing. Summarize reviewed history for the CLI, separating decisions from proposals. Gemini desktop: receipts with your own conversation ID or fresh request_id returns CLI progress for this chat. None of these actions sends a message.",
            {**caller,"action":{"enum":["link","changes","receipts","unlink","status"]},"desktop_id":STRING,"desktop_title":STRING,"receipt_id":STRING,
@@ -368,6 +376,12 @@ async def call_tool(name,arguments):
             return await independent(name, args, sid)
         if SOURCE=="Gemini" and not sid and args.get("request_id") and not args.get("unbound"):
             sid=routes.gemini_caller(args["request_id"],name)
+        if SOURCE == "Gemini" and name == "codex_result":
+            if not sid:
+                raise ValueError("Read the result from the originating Gemini conversation (source_session_id or fresh request_id).")
+            with routes.transaction():
+                pass  # Initialize the receipt schema for databases from earlier installations.
+            return output(codex_delivery.result(routes.identity(args["delivery_id"]),sid,collect=True))
         if name in {"peer_binding","dsh_result","dsh_agent"} and not sid:raise ValueError("Current source chat UUID required; use source_session_id (Codex: codex_thread_id).")
         if name=="antigravity_binding" and not (SOURCE=="Codex" and sid):
             raise ValueError("Binding management requires the calling Codex chat UUID.")
@@ -497,6 +511,19 @@ async def call_tool(name,arguments):
                     raise ValueError("Desktop delivery requires an existing Codex desktop binding.")
                 return await agency(name,args,meta,sid)
             elif not args.get("unbound") and ((SOURCE!="Codex" and name in ("codex_agent","antigravity_agent")) or name=="dsh_agent"):
+                if SOURCE=="Gemini" and name=="codex_agent" and sid:
+                    delegation_allowed()
+                    data = await codex_delivery.submit(sid,args,args.get("request_id") or meta.get("callId"),child_environment())
+                    state = data["status"]
+                    header = "[codex_agent | " + ("ok" if state == "complete" else state) + "]"
+                    lines = [header,"bridge_delivery_id="+data["bridge_delivery_id"]]
+                    if data.get("conversation_id"):
+                        lines.append("conversation_id="+data["conversation_id"])
+                    if data.get("binding_warning"):
+                        lines.append(data["binding_warning"])
+                    lines.extend(["",data.get("answer") or data.get("next","")])
+                    return types.CallToolResult(isError=state in ("rejected","unconfirmed"),
+                        content=[types.TextContent(type="text",text="\n".join(lines))],structuredContent=data)
                 if sid:return await agency(name,args,meta,sid)
                 if SOURCE=="Gemini" and name=="codex_agent" and not args.get("unbound"):
                     raise ValueError("For a bound dispatch provide source_session_id or a fresh UUID request_id. For a one-off use unbound:true.")

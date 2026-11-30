@@ -60,7 +60,10 @@ def reconcile_cards(tasks):
                 events.append(dict(time=peer.get('updated') or peer['started'],
                                    text='桥接投递记录 · ' + peer['status'], source='bridge-ledger'))
                 t['events'] = sorted(events, key=lambda e: e['time'])
-            if peer.get('end') and peer.get('status') == '已返回发起端' and t.get('status') not in ('已返回发起端', '失败', '超时', '已取消'):
+            if peer.get('end') and (peer.get('background_codex') or t.get('background_codex') or (
+                    peer.get('status') == '已返回发起端' and t.get('status') not in ('已返回发起端', '失败', '超时', '已取消'))):
+                if t.get('status') in ('失败','回执超时','已超时') and t.get('result'):
+                    t['receipt_error'] = t.get('receipt_error') or t['result']
                 t.update({field: peer[field] for field in ('result','status','activity','end','updated')})
         result.append(t)
     return [dict(t, parent_id=aliases[t['parent_id']]) if t.get('parent_id') in aliases else t

@@ -9,6 +9,7 @@ import shutil
 import sys
 import tempfile
 import tomllib
+import time
 from unittest.mock import patch
 from threading import Thread
 import uuid
@@ -27,6 +28,9 @@ class ModelHandler(BaseHTTPRequestHandler):
 
     def do_POST(self):
         request = json.loads(self.rfile.read(int(self.headers.get("Content-Length", 0))))
+        if "delayed delivery test" in json.dumps(request) and self.path.split("?")[0].endswith("/responses"):
+            self.server.delayed_calls += 1
+            time.sleep(3)
         if self.path.split("?")[0].endswith("/messages"):
             self.server.providers.add("Claude")
             message = {"id":"msg_local","type":"message","role":"assistant","model":"fixture",
@@ -138,6 +142,29 @@ async def exercise(home, server):
     gemini_entry = json.loads(agy_config.read_text(encoding="utf-8"))["mcpServers"]["agent-bridge"]
     sys.path.insert(0, str(ROOT))
     from monitor_binding_client import bridge_call
+    origin_chat = str(uuid.uuid4())
+    args = dict(source_session_id=origin_chat, task="delayed delivery test", working_dir=str(home),
+                request_id=str(uuid.uuid4()), timeout_seconds=1)
+    server.delayed_calls = 0
+    async with connection(env, gemini_entry) as first:
+        submission = await first.call_tool("codex_agent",args)
+        assert not submission.isError, submission.content
+        assert submission.structuredContent["status"] == "accepted"
+        ticket = submission.structuredContent["bridge_delivery_id"]
+    async with connection(env, gemini_entry) as second:
+        replay = await second.call_tool("codex_agent",args)
+        assert not replay.isError and replay.structuredContent["bridge_delivery_id"] == ticket
+        wrong = await second.call_tool("codex_result",dict(source_session_id=str(uuid.uuid4()),delivery_id=ticket))
+        assert wrong.isError
+        for _ in range(120):
+            reply = await second.call_tool("codex_result",dict(source_session_id=origin_chat,delivery_id=ticket))
+            assert not reply.isError,reply.content
+            if reply.structuredContent["status"] != "running":
+                break
+            await asyncio.sleep(.25)
+        assert reply.structuredContent["status"] == "complete",reply.structuredContent
+        assert reply.structuredContent["answer"] == ANSWER and server.delayed_calls == 1
+    print("Verified background Codex reply across MCP disconnect, original caller and exactly one execution")
     async with connection(env, gemini_entry) as gemini, connection(env, codex_entry) as codex:
         caller = await deliver(gemini, "codex_agent", home, unbound=True)
         peer, receipt = await deliver(codex, "antigravity_agent", home, codex_thread_id=caller, include_receipt=True)

@@ -192,6 +192,9 @@ def gemini_parent(path):
                             ids = re.findall(rf"(?m)^{field}=([0-9a-fA-F]{{8}}(?:-[0-9a-fA-F]{{4}}){{3}}-[0-9a-fA-F]{{12}})$", header)
                             if len(ids) == 1:
                                 batch[0][key] = ids[0].lower()
+                    if header.splitlines()[0] in ("[codex_agent | accepted]", "[codex_agent | running]") and batch[0].get("delivery_id"):
+                        batch[0].update(status="执行中",activity="Codex 后台执行中",result="",end=0,background_codex=True)
+                        batch[0]["events"][-1]["text"] = "Codex 后台已接单"
         elif typ == "USER_INPUT":
             attach_host_messages(turn_tasks, messages)
             pending, turn_tasks, messages = [], [], []

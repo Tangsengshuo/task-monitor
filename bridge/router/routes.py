@@ -132,6 +132,7 @@ SCHEMA = """
                 started REAL,prompt_hash TEXT,parent_key TEXT);
             CREATE INDEX IF NOT EXISTS trace_started ON delivery_trace(started);
             CREATE TABLE IF NOT EXISTS send_models(id TEXT PRIMARY KEY,requested TEXT,reported TEXT);
+            CREATE TABLE IF NOT EXISTS codex_jobs(id TEXT PRIMARY KEY,options TEXT NOT NULL,warning TEXT NOT NULL DEFAULT '',collected INTEGER NOT NULL DEFAULT 0);
             CREATE TABLE IF NOT EXISTS handoffs(sid TEXT PRIMARY KEY,desktop TEXT UNIQUE NOT NULL,
                 cwd TEXT NOT NULL,epoch TEXT UNIQUE NOT NULL,mark TEXT NOT NULL);
             CREATE TABLE IF NOT EXISTS handoff_rounds(ticket TEXT PRIMARY KEY,epoch TEXT NOT NULL,summary TEXT NOT NULL);
@@ -237,6 +238,11 @@ def reserve(source,sid,dest,cwd,request,task,model=""):
     session_id(source,sid)
     with transaction() as db:
         e=edge(db,source,sid,dest)
+        parent = os.environ.get("AGENT_BRIDGE_PARENT_DELIVERY")
+        if source == "Codex" and dest == "Gemini" and parent and db.execute(
+                "SELECT 1 FROM sends WHERE id=? AND source='Gemini' AND dest='Codex' "
+                "AND state='pending' AND (peer IS NULL OR peer=?)", (parent,sid)).fetchone():
+            raise ValueError("This Codex turn is answering Gemini. Return the answer in this turn; the original Gemini delivery is still active.")
         peer=legacy(source,sid,dest) or e.get("peer")
         if e and os.path.normcase(directory(e["cwd"]))!=os.path.normcase(directory(cwd)):raise ValueError("Binding belongs to "+e["cwd"])
         if peer and db.execute("SELECT 1 FROM sends WHERE state='pending' AND ((dest=? AND peer=?) OR (source=? AND sid=? AND dest=?))",(dest,peer,dest,peer,source)).fetchone():

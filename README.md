@@ -76,6 +76,8 @@ DSH 是可选集成。已启用 DSH 协作插件的机器可在安装时用 `-Ds
 
 ## 数据与卸载
 
+反重力通过监控软件的 `codex_agent` 派给 Codex 时，可用当前反重力会话的 `source_session_id` 和本次派单的 `request_id`。短任务直接返回答案，长任务最多等 15 秒即返回 `accepted` 和 `bridge_delivery_id`。随后在原反重力聊天里用 `codex_result` 查询，把该编号传给 `delivery_id`。重新连接后仍能读取同一份结果。同一请求编号指向原派单。后台默认最多执行 30 分钟，可用 `execution_timeout_seconds` 缩短。
+
 任务正文会传给目标 CLI 和该端已配置的模型服务。桥接记录默认保存在 `%APPDATA%\TaskMonitorBridge\peers.sqlite3`，包括任务正文、回执、会话 ID 和项目路径。监视器还读取本机客户端历史，并在用户主目录的 `.task-monitor\history.sqlite3` 保存展示记录；自定义 Codex 主目录时，该归档位于相应目录下。`%LOCALAPPDATA%\TaskMonitor\layout.json` 保存窗口状态。
 
 安装器会把桥接状态目录记入客户端配置。自定义目录时，安装和启动监视器均应设置同一个绝对路径 `AGENT_BRIDGE_BINDINGS_DIR`。绑定页只连接当前安装，并核对目录和接口版本。若目录含旧桥接的 `bindings.json`，请选择独立目标目录，使用迁移命令导入旧数据。

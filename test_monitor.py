@@ -224,6 +224,21 @@ class SourcesTests(unittest.TestCase):
             self.assertEqual(task.get("verified_peer"), peer)
             self.assertEqual(task.get("delivery_id"), expected_ticket)
 
+    def test_gemini_background_receipt_is_not_a_final_reply(self):
+        from monitor_chains import reconcile_cards
+        ticket = "00000000-0000-4000-8000-000000000002"
+        call = dict(name="call_mcp_tool",args=dict(ServerName="agent-bridge",ToolName=CODEX,Arguments={"task":"ping"}))
+        path = self.log("brain/one/.system_generated/logs/transcript_full.jsonl", [
+            dict(type="PLANNER_RESPONSE",step_index=1,created_at=self.when,tool_calls=[call]),
+            dict(type="GENERIC",status="DONE",created_at=self.when,
+                 content=f"[codex_agent | accepted]\nbridge_delivery_id={ticket}\n\nPoll codex_result.")])
+        row, = gemini_parent(path)
+        self.assertEqual((row["status"],row["end"],row["result"],row["delivery_id"]),("执行中",0,"",ticket))
+        for state in ("执行端已回复","回执待核对","失败","已返回发起端"):
+            peer = dict(row,id="peer/"+ticket,status=state,activity=state,result="receipt",end=row["started"]+1)
+            merged, = reconcile_cards([row,peer])
+            self.assertEqual((merged["status"],merged["result"]),(state,"receipt"))
+
     def test_gemini_partial_tail_recovers_and_uses_host_completion_time(self):
         call = dict(name="call_mcp_tool",args=dict(ServerName="agent-bridge", ToolName=CODEX,Arguments={"task":"ping"}))
         p = self.log("brain/one/.system_generated/logs/transcript_full.jsonl",[
