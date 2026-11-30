@@ -12,6 +12,61 @@ import sqlite3
 import time
 
 
+def reconcile_cards(tasks):
+    """Prefer the host's card when the bridge ledger describes the same call."""
+    native = defaultdict(list)
+    tickets = defaultdict(list)
+    initials = defaultdict(list)
+    for row in tasks:
+        key = row.get('source_id') or row['id']
+        source = row.get('direction', '').partition(' → ')[0]
+        if row.get('delivery_id') and not key.startswith('peer/'):
+            tickets[row['delivery_id']].append(row)
+        if source in ('Codex', 'Gemini') and key.startswith((source+'/', 'bridge/')) and row.get('caller_session') and row.get('prompt'):
+            native[row['direction'], row['caller_session'], row['prompt'].strip()].append(row)
+        if row.get('dsh_initial') and row.get('rpc_id'):
+            initials[row.get('dsh_task_id'), row.get('child_id')].append(row)
+
+    proposals = defaultdict(list)
+    aliases = {}
+    for row in tasks:
+        if row.get('seq') == 0 and not row.get('rpc_id') and row.get('dsh_task_id'):
+            match = initials[row['dsh_task_id'], row.get('child_id')]
+            if len(match) == 1:
+                aliases[row['id']] = match[0]['id']
+        if not row['id'].startswith('peer/') or not row.get('delivery_id'):
+            continue
+        matched = tickets.get(row['delivery_id'])
+        if not matched:
+            candidates = native[row.get('direction'), row.get('caller_session'), row.get('prompt','').strip()]
+            matched = [t for t in candidates if not t.get('delivery_id') and
+                       t['started']-1 <= row['started'] <= (t.get('end') or
+                       t['started'] + max(1800, t.get('timeout') or 0) + 60)+1]
+        if len(matched) == 1:
+            proposals[matched[0]['id']].append(row)
+
+    result = []
+    for t in tasks:
+        peers = proposals.get(t['id'], ())
+        if len(peers) == 1:
+            peer = peers[0]
+            aliases[peer['id']] = t['id']
+            t = dict(t, delivery_id=peer['delivery_id'])
+            for field in ('child_id','reported_model','requested_model','cwd','parent_id'):
+                if not t.get(field) and peer.get(field):
+                    t[field] = peer[field]
+            if peer.get('status'):
+                events = [e for e in t.get('events', ()) if e.get('source') != 'bridge-ledger']
+                events.append(dict(time=peer.get('updated') or peer['started'],
+                                   text='桥接投递记录 · ' + peer['status'], source='bridge-ledger'))
+                t['events'] = sorted(events, key=lambda e: e['time'])
+            if peer.get('end') and peer.get('status') == '已返回发起端' and t.get('status') not in ('已返回发起端', '失败', '超时', '已取消'):
+                t.update({field: peer[field] for field in ('result','status','activity','end','updated')})
+        result.append(t)
+    return [dict(t, parent_id=aliases[t['parent_id']]) if t.get('parent_id') in aliases else t
+            for t in result if t['id'] not in aliases]
+
+
 def attach_chains(tasks, cutoff):
     root = Path(os.environ.get('AGENT_BRIDGE_BINDINGS_DIR') or Path(os.environ['APPDATA'])/'TaskMonitorBridge')
     path = root/'peers.sqlite3'
@@ -110,11 +165,19 @@ def attach_codex_turns(tasks, db):
         turn = matches.pop()
         parent['codex_turn'] = sid, turn
         reads = db.execute("SELECT item_json FROM thread_items WHERE thread_id=? AND turn_id=? "
-                           "AND item_type='mcpToolCall' AND json_extract(item_json,'$.server')='agent-bridge' "
-                           "AND json_extract(item_json,'$.tool')='dsh_agent'", (sid,turn))
+                           "AND item_type='mcpToolCall' AND ((json_extract(item_json,'$.server')='agent-bridge' "
+                           "AND json_extract(item_json,'$.tool')='dsh_agent') OR "
+                           "(json_extract(item_json,'$.server')='deepseek-harness' AND "
+                           "json_extract(item_json,'$.tool') IN ('dsh_submit','dsh_followup')))", (sid,turn))
         for (raw,) in reads:
             try:
                 call = json.loads(raw)
+                if call.get('server') == 'deepseek-harness':
+                    from monitor_peer_history import native_dsh_dispatch
+                    dispatch = native_dsh_dispatch(call, sid, parent['started'])
+                    if dispatch:
+                        parent.setdefault('native_dsh', []).append(dispatch[0])
+                    continue
                 receipt = (call.get('result') or {}).get('structuredContent') or {}
                 if receipt.get('status') == 'accepted':
                     parent.setdefault('nested_dsh', []).append((receipt.get('bridge_delivery_id'),
@@ -231,7 +294,12 @@ def link_records(tasks, traces):
     claims = defaultdict(set)
     candidates = defaultdict(set)
     native_turns = defaultdict(list)
+    dsh_rounds = defaultdict(list)
     for t in tasks:
+        if t.get('rpc_id') and t.get('dsh_task_id'):
+            dsh_rounds[t['dsh_task_id'], 'request', t['rpc_id']].append(t['id'])
+            if t.get('dsh_initial'):
+                dsh_rounds[t['dsh_task_id'], 'initial', t.get('child_id')].append(t['id'])
         if t.get('delivery_id'):
             by_ticket[t['delivery_id']].add(t['id'])
         source, sep, dest = t['direction'].partition(' → ')
@@ -292,7 +360,11 @@ def link_records(tasks, traces):
         if card.get('dsh_task_id'):
             old_dsh[card['dsh_task_id'], card.get('child_id'), prompt_hash(card['prompt'])].append(card)
     for parent in tasks:
-        for child in native_turns.get(parent.get('codex_turn'), ()):
+        for key in parent.get('native_dsh', ()):
+            matched = dsh_rounds[tuple(key)]
+            if len(matched) == 1:
+                claims[matched[0]].add(parent['id'])
+        for child in native_turns.get(tuple(parent.get('codex_turn') or ()), ()):
             if child != parent['id']:
                 claims[child].add(parent['id'])
         for ticket, task_id, sid, digest in parent.get('nested_dsh', ()):

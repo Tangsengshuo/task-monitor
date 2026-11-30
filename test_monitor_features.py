@@ -13,7 +13,7 @@ from pathlib import Path
 from types import SimpleNamespace
 from unittest.mock import patch
 
-from monitor_chains import attach_codex_turns, link_records
+from monitor_chains import attach_codex_turns, link_records, reconcile_cards
 from monitor_peer_history import attach_dsh_dispatches, native_dsh_dispatch
 from monitor_quota import Bucket, QuotaFeed, recent_codex_quota
 from monitor_result_view import parse_acceptance
@@ -79,6 +79,41 @@ class DshDispatchTests(unittest.TestCase):
 
 
 class ChainTests(unittest.TestCase):
+    def test_merge_ledger_only_with_a_unique_host_call(self):
+        host = record('Gemini/g/1', 'Gemini → Codex', 'same', caller_session='g', reported_model='model')
+        ledger = dict(host, id='peer/d', started=21, delivery_id='d', reported_model='')
+        child = record('DSH/s/9', 'Codex → DSH', 'work', parent_id='peer/d')
+        merged, step = reconcile_cards([ledger, host, child])
+        self.assertEqual((merged['id'], merged['delivery_id'], merged['reported_model']), ('Gemini/g/1','d','model'))
+        self.assertEqual(step['parent_id'], host['id'])
+        for additional in (dict(host, id='Gemini/g/2'), dict(ledger, id='peer/d2', delivery_id='d2')):
+            self.assertEqual(len(reconcile_cards([host, ledger, additional])), 3)
+        for separate in (dict(ledger, caller_session='other'), dict(ledger, started=90)):
+            self.assertEqual(len(reconcile_cards([host, separate])), 2)
+
+    def test_native_dsh_receipts_link_only_dispatched_rounds(self):
+        parent = record('Gemini/g/1', 'Gemini → Codex','original', child_id='chat')
+        base = dict(child_id='s', dsh_task_id='task')
+        initial = record('DSH/s/9','Codex → DSH','run',rpc_id='r1', dsh_initial=True, **base)
+        follow = record('DSH/s/18','Codex → DSH','continue',rpc_id='r2', **base)
+        other = dict(follow, id='DSH/s/27', rpc_id='r3')
+        placeholder = record('DSH/s/0','Codex → DSH','run',seq=0, **base)
+        cards = reconcile_cards([parent, placeholder, initial, follow, other])
+        with closing(sqlite3.connect(':memory:')) as db:
+            db.execute('CREATE TABLE thread_items(thread_id, turn_id, item_type, created_at_ms, item_json)')
+            rows = [('turn','userMessage', dict(content=[dict(type='text',text='original')]))]
+            for turn, tool, request in [('turn','dsh_submit',''), ('turn','dsh_followup','r2'), ('other','dsh_followup','r3')]:
+                rows.append((turn, 'mcpToolCall', dict(tool=tool, server='deepseek-harness', status='completed',
+                    arguments=dict(task_id='task',request_id=request),
+                    result=dict(structuredContent=dict(status='accepted',task_id='task',session_id='s')))))
+            for turn, kind, item in rows:
+                db.execute("INSERT INTO thread_items VALUES('chat',?,?,22000,?)", (turn,kind,json.dumps(item)))
+            attach_codex_turns(cards, db)
+        link_records(cards, [])
+        self.assertEqual(len(cards), 4)
+        self.assertEqual((initial['parent_id'],follow['parent_id']), (parent['id'],parent['id']))
+        self.assertNotIn('parent_id',other)
+
     def test_same_chat_separate_turns_and_duplicate_calls(self):
         parent = record('p1', 'Codex → Gemini', 'first', delivery_id='root1')
         other = record('p2', 'Codex → Gemini', 'next', delivery_id='root2')
@@ -362,7 +397,11 @@ class DesktopCardTests(unittest.TestCase):
                         w._set_card_pref('pinned')
                         with patch.object(ui['simpledialog'],'askstring',return_value='长期仿真'):
                             w._set_card_pref('name')
-                        self.assertEqual([w._tree._resolve(k) for k in w._tree.keys],['old','new'])
+                        self.assertEqual([w._tree._resolve(k) for k in w._tree.keys],['old'])
+                        self.assertIn('Codex → Gemini → DSH',w._tree.records['old'][1])
+                        self.assertEqual(w._tree._round_numbers, {'old':1, 'new':1})
+                        w._update_meta()
+                        self.assertIn('1 项任务',w._list_count.cget('text'))
                         self.assertIn('长期仿真',w._summary.get('1.0','end'))
                         w._tree.selection_set('new');w._on_tree_select()
                         self.assertIn('验收摘要',w._result_text.get('1.0','end'))
@@ -380,6 +419,7 @@ class DesktopCardTests(unittest.TestCase):
                         self.assertEqual([w._tree._resolve(k) for k in w._tree.keys],['new'])
                         w._set_card_pref('hidden')
                         w._toggle_hidden()
-                        self.assertEqual([w._tree._resolve(k) for k in w._tree.keys],['old','new'])
+                        w._tree.reveal('new')
+                        self.assertEqual(w._tree.keys[1:],['old','new'])
                 finally:
                     w._shutdown()

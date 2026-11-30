@@ -11,6 +11,7 @@ from pathlib import Path
 
 import monitor_archive
 import monitor_agy
+from monitor_chains import reconcile_cards
 from monitor_peer_history import native_dsh_dispatch, attach_dsh_dispatches
 
 
@@ -328,7 +329,7 @@ def codex_child(path, prompts):
                 last_reply = stamp(r.get("timestamp"))
                 reply_text = b["last_agent_message"]
         if prompt:
-            return dict(prompt=prompt,start=stamp(first.get("timestamp")),model=model,cwd=meta.get("cwd",""),events=events,target=CODEX,reply_time=last_reply,reply_text=reply_text)
+            return dict(prompt=prompt,start=stamp(first.get("timestamp")),model=model,cwd=meta.get("cwd",""),session=meta.get("id"),events=events,target=CODEX,reply_time=last_reply,reply_text=reply_text)
     finally:
         rows.close()
 
@@ -357,6 +358,8 @@ def associate(tasks, children, now):
         matches = possibilities[t["id"]]
         if len(matches) == 1 and owners[matches[0]] == 1:
             c = children[matches[0]]
+            if c.get("session") and c["target"] == CODEX:
+                t["child_id"] = c["session"]
             if c.get("agy_turn_id"):
                 t["agy_turn_id"] = c["agy_turn_id"]
             t["reported_model"] = c["model"]
@@ -637,10 +640,10 @@ class Monitor:
             from monitor_peer_history import outgoing, dsh_context
             try:
                 peers = {t["delivery_id"]: t for t in outgoing(cutoff)}
-                seen = {t.get("delivery_id") for t in tasks}
-                tasks.extend(t for did, t in peers.items() if did not in seen)
+                tasks.extend(peers.values())
                 from monitor_dsh import rows as dsh_rows
                 tasks.extend(dsh_rows(cutoff, *dsh_context(dispatches)))
+                tasks = reconcile_cards(tasks)
                 from monitor_chains import attach_chains
                 attach_chains(tasks, cutoff)
             except (OSError, ValueError, ImportError, sqlite3.Error) as error:
@@ -666,4 +669,4 @@ class Monitor:
         except (sqlite3.Error, OSError, ValueError) as error:
             self.warnings.append("本地显示历史暂不可用："+str(error))
         attach_dsh_dispatches(tasks,dispatches)
-        return sorted(monitor_agy.visible_tasks(tasks),key=lambda t:t["started"],reverse=True)
+        return sorted(reconcile_cards(monitor_agy.visible_tasks(tasks)),key=lambda t:t["started"],reverse=True)

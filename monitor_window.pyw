@@ -256,6 +256,23 @@ def _codex_chat(raw):
         return None
 
 
+def _chain_roots(records):
+    roots = {}
+    for key in records:
+        trail = set()
+        cursor = key
+        while cursor not in roots and cursor not in trail and records[cursor].parent_id in records:
+            trail.add(cursor)
+            cursor = records[cursor].parent_id
+        if cursor in trail:
+            roots.update((member, member) for member in trail)
+        else:
+            root = roots.get(cursor, cursor)
+            roots[cursor] = root
+            roots.update((member, root) for member in trail)
+    return roots
+
+
 def _normalize_task(raw, index: int):
     """单条任务 -> TaskRecord；结构完全不符时返回 None。"""
     if not isinstance(raw, dict):
@@ -2195,25 +2212,54 @@ class MonitorWindow:
         for record in self._tasks:
             if record.parent_id in self._by_id:
                 self._children.setdefault(record.parent_id, []).append(record)
-        grouped = {}
-        for key,task in self._by_id.items():
-            if task.codex_chat:
-                grouped.setdefault(task.codex_chat, []).append(key)
+        self._chain_roots = _chain_roots(self._by_id)
+        grouped, steps = {}, {}
+        for key, root in self._chain_roots.items():
+            if key == root:
+                owner = self._by_id[root].codex_chat or 'task:' + root
+                grouped.setdefault(owner, []).append(root)
+            else:
+                steps.setdefault(root, []).append(key)
         groups,round_numbers = {},{}
-        for owner,keys in grouped.items():
-            keys.sort(key=lambda k:(self._by_id[k].dispatched_at or 0,self._by_id[k].source_id or k))
-            visible = tuple(k for k in keys if k in cards)
+        def dispatch_order(key):
+            task = self._by_id[key]
+            return task.dispatched_at or 0, task.source_id or key
+        for owner, roots in grouped.items():
+            visible = []
+            for number, root in enumerate(sorted(roots, key=dispatch_order), 1):
+                # Expanded members are drawn in reverse order: show the root before its steps.
+                for k in [*sorted(steps.get(root, ()), key=dispatch_order, reverse=True), root]:
+                    if k in cards:
+                        visible.append(k)
+                        round_numbers[k] = number
             if visible:
-                groups[owner]=visible
-                for number,k in enumerate(keys,1):
-                    if k in cards:round_numbers[k]=number
-        titles = dict(group_titles(groups)) if not self._options.get('mock') else {}
+                groups[owner] = tuple(visible)
+        titles = dict(group_titles([g for g in groups if not g.startswith('task:')])) if not self._options.get('mock') else {}
+        for gid in groups:
+            if gid.startswith('task:'):
+                root = gid[5:]
+                titles[gid] = self._display_title(self._by_id[root])
         for key in cards:
-            if not self._by_id[key].codex_chat:
-                # A missing caller identifies only this delivery, even when directories match.
-                gid = 'task:' + key
-                groups[gid] = (key,)
-                titles[gid] = cards[key][2]
+            if self._chain_roots[key] != key:
+                status, meta, title, *rest = cards[key]
+                cards[key] = (status, meta, '↳ ' + title, *rest)
+            elif key in steps:
+                status, meta, *rest = cards[key]
+                cursor = key
+                visited = {key}
+                while self._children.get(cursor):
+                    children = self._children[cursor]
+                    if len(children) != 1:
+                        meta += f' · {len(steps[key])} 个子步骤'
+                        break
+                    child = children[0]
+                    source, separator, target = child.direction.partition(' → ')
+                    if child.id in visited or not separator or not meta.endswith(' → ' + source):
+                        break
+                    meta += ' → ' + target
+                    cursor = child.id
+                    visited.add(cursor)
+                cards[key] = (status, meta, *rest)
         self._tree.set_records(cards, groups, searching=bool(query), round_numbers=round_numbers,
                                group_titles=titles)
         self._tree.set_unread(unread)
@@ -2520,9 +2566,11 @@ class MonitorWindow:
             age = time.time() - self._last_ok_at
             if age > STUCK_SECONDS:
                 parts.append('已 %s 无新数据' % _duration(age))
-        visible = [self._by_id[key] for key in self._tree.records]
-        projects = {_project_key(t.cwd) for t in visible if t.cwd}
-        active = sum(t.status in ('执行中', '运行中') for t in visible)
+        roots = getattr(self, '_chain_roots', {})
+        visible = {roots.get(key, key) for key in self._tree.records}
+        projects = {_project_key(self._by_id[k].cwd) for k in visible if self._by_id[k].cwd}
+        active = len(visible.intersection(roots.get(k, k) for k,t in self._by_id.items()
+                                         if t.status in ('执行中', '运行中')))
         if self._mode_label != '真实后端':
             parts.append(self._mode_label)
         self._meta_label.configure(text=' · '.join(parts))

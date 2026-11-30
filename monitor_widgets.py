@@ -652,7 +652,7 @@ class TaskCards(tk.Canvas):
         else:
             points = (cx-px(2), cy-px(5), cx+px(3), cy, cx-px(2), cy+px(5))
         self.create_line(points, width=max(2, px(2)), fill=self.foreground, tags='art')
-        count = f'{len(members)} 轮'
+        count = f'{len({self._round_numbers.get(key, key) for key in members})} 轮'
         count_right = cx - px(15)
         self.create_text(count_right, cy, text=count, font=self.status_strong, anchor='e',
                          fill=self.foreground, tags='art')
