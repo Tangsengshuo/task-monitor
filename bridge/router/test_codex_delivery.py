@@ -45,6 +45,11 @@ class CodexDeliveryTests(unittest.IsolatedAsyncioTestCase):
         with routes.delivery_lock(self.ticket):
             self.assertEqual(codex_delivery.result(self.ticket,self.source)["status"],"running")
         self.assertEqual(codex_delivery.result(self.ticket,self.source)["status"],"unconfirmed")
+        with routes.transaction() as db:
+            db.execute("UPDATE sends SET peer=? WHERE id=?",(self.peer,self.ticket))
+        with patch.object(codex_delivery,"saved_answer",return_value="verified original"):
+            self.assertEqual(codex_delivery.result(self.ticket,self.source)["answer"],"verified original")
+        self.assertEqual(codex_delivery.result(self.ticket,self.source)["status"],"complete")
 
     def test_recover_exact_completed_turn_in_bound_workspace(self):
         path = Path(self.cwd)/"rollout.jsonl"

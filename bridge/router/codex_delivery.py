@@ -82,7 +82,7 @@ def result(ticket, sid, collect=False):
     row = lookup(ticket, sid)
     if not row:
         raise ValueError("No such Codex delivery for this Gemini conversation.")
-    if row["state"] == "pending" and time.time() - row["started"] > 30:
+    if (row["state"] == "pending" or (row["state"] == "unconfirmed" and row["peer"])) and time.time() - row["started"] > 30:
         try:
             lock = routes.delivery_lock(ticket)
         except ValueError:
@@ -90,14 +90,18 @@ def result(ticket, sid, collect=False):
         else:
             with lock:
                 row = lookup(ticket,sid)
-                if row["state"] == "pending":
+                if row["state"] in ("pending","unconfirmed"):
                     answer = saved_answer(row)
                     if isinstance(answer,str) and answer.strip():
                         with routes.transaction() as db:
                             db.execute("INSERT OR IGNORE INTO codex_jobs(id,options,warning) VALUES(?,'',?)",
                                        (ticket,"Recovered from the completed original Codex turn.",))
-                        routes.finish(ticket,row["peer"],answer,model=routes.observed_model("Codex",row["peer"]),publish_binding=False)
-                    else:
+                            db.execute("UPDATE sends SET state='complete',answer=?,ended=coalesce(ended,?) "
+                                       "WHERE id=? AND state IN ('unconfirmed','pending')",(answer,time.time(),ticket))
+                            model = routes.observed_model("Codex",row["peer"])
+                            if model:
+                                db.execute("UPDATE send_models SET reported=? WHERE id=?",(model,ticket))
+                    elif row["state"] == "pending":
                         routes.finish(ticket,None,"Worker stopped before a verified receipt. Inspect the original Codex turn.","unconfirmed")
             row = lookup(ticket, sid)
     state = row["state"]
