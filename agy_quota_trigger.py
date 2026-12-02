@@ -74,7 +74,7 @@ def bridge_config():
 async def bridge(check=False):
     server = bridge_config()
     params = StdioServerParameters(command=server['command'], args=server.get('args', []),
-                                   env={**os.environ, **server.get('env', {})}, cwd=server.get('cwd'))
+                                   env={**os.environ, **server.get('env', {}), 'TASK_MONITOR_QUOTA_BACKGROUND':'1'}, cwd=server.get('cwd'))
     async with asyncio.timeout(CLI_TIMEOUT + 60), stdio_client(params, errlog=sys.stderr) as streams, ClientSession(*streams) as client:
         await client.initialize()
         if check:

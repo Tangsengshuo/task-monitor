@@ -169,15 +169,19 @@ def load_codex():
 
 
 class AgyAccessError(RuntimeError):
-    """The subscription client explicitly refused the current account or location."""
+    """The subscription client requires login or refused the current account or location."""
 
 
 def load_agy(command):
     # On Windows the CLI's self-updater opens a separate terminal during background polls.
     env = {**os.environ, 'AGY_CLI_DISABLE_AUTO_UPDATE': 'true'} if os.name == 'nt' else None
+    # CREATE_NO_WINDOW still gives a Windows console app a usable CONIN$. With
+    # no controlling console, agy can silently authenticate but cannot prompt.
     result = subprocess.run([executable('agy'), '-p', '/' + command, '--output-format', 'json'],
-                            stdin=subprocess.DEVNULL, stdout=subprocess.PIPE, stderr=subprocess.DEVNULL,
-                            timeout=25, creationflags=HIDDEN, env=env)
+                            input=b'', capture_output=True, timeout=25,
+                            creationflags=getattr(subprocess, 'DETACHED_PROCESS', 0), env=env)
+    if result.returncode and b'authentication required' in (result.stdout + (result.stderr or b'')).lower():
+        raise AgyAccessError('反重力 CLI 需要登录')
     try:
         packet = json.loads(result.stdout)
     except (ValueError, UnicodeError):
@@ -307,6 +311,8 @@ class QuotaFeed:
             rows, error = [], '未找到客户端'
         except (queue.Empty, subprocess.TimeoutExpired):
             rows, error = [], '查询超时'
+        except AgyAccessError as exc:
+            rows, error = [], str(exc)
         except Exception:
             rows, error = [], '读取失败'
         stamp = time.time()

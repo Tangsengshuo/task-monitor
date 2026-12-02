@@ -22,6 +22,15 @@ class MorningQuotaTest(unittest.TestCase):
     old_reset = slot + WINDOW + 8
     new_reset = old_reset + 11
 
+    def test_background_reads_do_not_offer_interactive_login(self):
+        denied = subprocess.CompletedProcess([], 1, b'', b"Error: authentication required. Run 'agy' to log in.")
+        with patch('monitor_quota.executable', return_value='agy'), patch('monitor_quota.subprocess.run', return_value=denied) as call:
+            for command in ('usage','credits'):
+                with self.assertRaisesRegex(AgyAccessError, '需要登录'):
+                    load_agy(command)
+                self.assertEqual(call.call_args.kwargs['creationflags'], getattr(subprocess,'DETACHED_PROCESS',0))
+                self.assertEqual(call.call_args.kwargs['input'], b'')
+
     def test_explicit_region_denial_is_preserved_from_nonzero_cli_exit(self):
         result = subprocess.CompletedProcess([], 1, stdout=b'{"status":"ERROR","error":"Eligibility check failed: '
             b'Your current account is not eligible for Antigravity, because it is not currently available in your location."}')

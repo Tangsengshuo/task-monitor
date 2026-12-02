@@ -227,10 +227,13 @@ async def dispatch(provider, options, peer, env):
         selected = await agy_tier(options["tier"], env, cwd)
         args += ["--model", selected]
     with tempfile.TemporaryFile() as out, tempfile.TemporaryFile() as err:
+        flags = getattr(subprocess, "CREATE_NO_WINDOW", 0)
+        if provider == "Gemini" and env.get("TASK_MONITOR_QUOTA_BACKGROUND") == "1":
+            flags = getattr(subprocess, "DETACHED_PROCESS", 0)
         try:
             proc = await asyncio.create_subprocess_exec(*args, cwd=cwd, env=env,
                 stdin=asyncio.subprocess.PIPE, stdout=out, stderr=err,
-                creationflags=getattr(subprocess, "CREATE_NO_WINDOW", 0))
+                creationflags=flags)
         except OSError as exc:
             raise BeforeSend(f"Cannot start {provider} CLI: {exc}") from exc
         try:
