@@ -10,6 +10,7 @@ import json
 import os
 from pathlib import Path
 import sqlite3
+import subprocess
 import sys
 import time
 import tomllib
@@ -18,14 +19,13 @@ import uuid
 from mcp import ClientSession, StdioServerParameters
 from mcp.client.stdio import stdio_client
 
-from monitor_quota import AgyAccessError, load_agy
+from monitor_quota import AgyAccessError, load_agy, run_agy_query
 
 
 BEIJING = timezone(timedelta(hours=8))
 WINDOW = 5 * 3600
 MARGIN = 5
 CLI_TIMEOUT = 300  # Allow the configured provider to fall back after a network timeout.
-MODEL = os.environ.get('TASK_MONITOR_QUOTA_MODEL', 'gemini-3.8-flash-low')
 DATA = Path(os.environ['LOCALAPPDATA']) / 'AntigravityQuotaTrigger'
 
 
@@ -71,7 +71,35 @@ def bridge_config():
     return server
 
 
-async def bridge(check=False):
+class QuotaModelError(RuntimeError):
+    pass
+
+
+def quota_model():
+    try:
+        catalog = run_agy_query(['models'])
+        catalog.check_returncode()
+    except (OSError, subprocess.SubprocessError) as exc:
+        raise QuotaModelError(f'读取反重力模型列表失败：{exc}') from exc
+    models = []
+    for line in catalog.stdout.decode('utf-8-sig', errors='replace').splitlines():
+        parts = line.split(None, 1)
+        if len(parts) == 2 and parts[0].lower().startswith('gemini-'):
+            models.append((parts[0], parts[1].strip().lower()))
+    requested = os.environ.get('TASK_MONITOR_QUOTA_MODEL', '').strip()
+    if requested:
+        if any(model == requested for model, _ in models):
+            return requested
+        raise QuotaModelError(f'指定的 Gemini 模型未列出：{requested}')
+    # Preserve catalog order among equally suitable models. Prefer a low-effort
+    # Gemini, using Flash when offered. Orchestrators have separate display names.
+    candidates = [(model, label) for model, label in models if label.startswith('gemini ')]
+    if not candidates:
+        raise QuotaModelError('当前账号的模型列表中没有可用的 Gemini 模型')
+    return min(candidates, key=lambda item: (not item[1].endswith('(low)'), 'flash' not in item[1]))[0]
+
+
+async def bridge(model, check=False):
     server = bridge_config()
     params = StdioServerParameters(command=server['command'], args=server.get('args', []),
                                    env={**os.environ, **server.get('env', {}), 'TASK_MONITOR_QUOTA_BACKGROUND':'1'}, cwd=server.get('cwd'))
@@ -86,7 +114,7 @@ async def bridge(check=False):
         work = DATA / 'workspace'
         work.mkdir(parents=True, exist_ok=True)
         result = await client.call_tool('antigravity_agent', {
-            'task': '只回复 OK', 'model': MODEL, 'mode': 'reason', 'working_dir': str(work),
+            'task': '只回复 OK', 'model': model, 'mode': 'reason', 'working_dir': str(work),
             'unbound': True, 'request_id': str(uuid.uuid4()), 'timeout_seconds': CLI_TIMEOUT,
         }, read_timeout_seconds=timedelta(seconds=CLI_TIMEOUT + 30))
     if result.isError:
@@ -143,16 +171,17 @@ def run(db, now=time.time, sleep=time.sleep, read=snapshot, send=None):
     slot, end = slot_bounds(now())
     existing = db.execute('SELECT status, sent FROM runs WHERE slot=?', (slot,)).fetchone()
     # Earlier versions recorded an open window without sending the scheduled request.
-    if existing and existing not in (('窗口已开启', None), ('服务拒绝，未投递', None)):
+    if existing and existing not in (('窗口已开启', None), ('服务拒绝，未投递', None), ('模型未就绪，未投递', None)):
         print(stamp(slot), existing[0])
         return 0 if existing[0] in ('刷新已核实', '窗口已开启，调用成功') else 2
-    def preflight():
+    def preflight(query=read):
         try:
-            return read()
-        except AgyAccessError as exc:
+            return query()
+        except (AgyAccessError, QuotaModelError) as exc:
+            status = '模型未就绪，未投递' if isinstance(exc, QuotaModelError) else '服务拒绝，未投递'
             db.execute('''INSERT INTO runs(slot,status,detail) VALUES(?,?,?)
                           ON CONFLICT(slot) DO UPDATE SET status=excluded.status, detail=excluded.detail
-                          WHERE runs.sent IS NULL''', (slot, '服务拒绝，未投递', str(exc)))
+                          WHERE runs.sent IS NULL''', (slot, status, str(exc)))
             raise
 
     before = preflight()
@@ -169,25 +198,28 @@ def run(db, now=time.time, sleep=time.sleep, read=snapshot, send=None):
         latest = preflight()
         if latest is not None:
             before = latest
+    if before and before.remaining == '停用':
+        raise RuntimeError('Gemini 5 小时额度已停用')
+    if send is None:
+        model = preflight(quota_model)
     sent = now()
     if sent >= end:
         print('本时段已结束')
         return 0
-    if before and before.remaining == '停用':
-        raise RuntimeError('Gemini 5 小时额度已停用')
     already_open = before and before.reset and slot <= before.reset - WINDOW <= sent < before.reset
     # Commit before dispatch. A second launcher or a crash with an unknown
     # delivery outcome must never cause a second model call for the same slot.
     claim = db.execute('''INSERT INTO runs(slot,status,sent,old_reset) VALUES(?,?,?,?)
                        ON CONFLICT(slot) DO UPDATE SET status=excluded.status, sent=excluded.sent,
                            old_reset=excluded.old_reset, detail=NULL
-                       WHERE runs.status IN ('窗口已开启','服务拒绝，未投递') AND runs.sent IS NULL''',
+                       WHERE runs.status IN ('窗口已开启','服务拒绝，未投递','模型未就绪，未投递') AND runs.sent IS NULL''',
                        (slot, '已开始投递', sent, before.reset if before else None))
     if not claim.rowcount:
         return 0
     try:
         if send is None:
-            asyncio.run(bridge())
+            print('调用模型', model, flush=True)
+            asyncio.run(bridge(model))
         else:
             send()
     except Exception as exc:
@@ -253,13 +285,14 @@ def main():
         return 0
     if args.action != 'history':
         for key, value in bridge_config().get('env', {}).items():
-            if key.upper() in ('ALL_PROXY', 'HTTP_PROXY', 'HTTPS_PROXY', 'NO_PROXY', 'AGY_BIN'):
+            if key.upper() in ('ALL_PROXY', 'HTTP_PROXY', 'HTTPS_PROXY', 'NO_PROXY', 'AGY_BIN', 'TASK_MONITOR_QUOTA_MODEL'):
                 os.environ.setdefault(key, value)
         print(stamp(time.time()), args.action, flush=True)
     if args.action == 'check':
-        asyncio.run(bridge(check=True))
+        model = quota_model()
+        asyncio.run(bridge(model, check=True))
         row = quota()
-        print('桥接已就绪', MODEL, row.remaining, stamp(row.reset) if row.reset else '无刷新时间')
+        print('桥接已就绪', model, row.remaining, stamp(row.reset) if row.reset else '无刷新时间')
         return 0
     with closing(open_db(DATA)) as db:
         if args.action == 'run':
@@ -277,6 +310,6 @@ if __name__ == '__main__':
         sys.stdout = sys.stderr = (DATA / 'trigger.log').open('a', encoding='utf-8', buffering=1)
     try:
         sys.exit(main())
-    except AgyAccessError as exc:
+    except (AgyAccessError, QuotaModelError) as exc:
         print(str(exc), file=sys.stderr, flush=True)
         sys.exit(3)

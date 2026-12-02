@@ -173,7 +173,7 @@ class AgyAccessError(RuntimeError):
     """The subscription client requires login or refused the current account or location."""
 
 
-def load_agy(command):
+def run_agy_query(args):
     try:
         ready = monitor_agy_login.ready()
     except OSError as exc:
@@ -192,7 +192,7 @@ def load_agy(command):
             env.pop(key, None)
     # CREATE_NO_WINDOW still gives a Windows console app a usable CONIN$. With
     # no controlling console, agy can silently authenticate but cannot prompt.
-    result = subprocess.run([executable('agy'), '-p', '/' + command, '--output-format', 'json'],
+    result = subprocess.run([executable('agy'), *args],
                             input=b'', capture_output=True, timeout=25,
                             creationflags=getattr(subprocess, 'DETACHED_PROCESS', 0), env=env, cwd=cwd)
     if result.returncode and b'authentication required' in (result.stdout + (result.stderr or b'')).lower():
@@ -201,6 +201,11 @@ def load_agy(command):
         except OSError:
             pass  # The CLI log also records this denial.
         raise AgyAccessError('等待反重力 CLI 登录')
+    return result
+
+
+def load_agy(command):
+    result = run_agy_query(['-p', '/' + command, '--output-format', 'json'])
     try:
         packet = json.loads(result.stdout)
     except (ValueError, UnicodeError):

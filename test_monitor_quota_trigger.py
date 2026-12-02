@@ -12,7 +12,7 @@ import unittest
 from types import SimpleNamespace
 from unittest.mock import AsyncMock, MagicMock, Mock, patch
 
-from agy_quota_trigger import BEIJING, WINDOW, bridge, confirmed, open_db, run
+from agy_quota_trigger import BEIJING, WINDOW, QuotaModelError, bridge, confirmed, open_db, quota_model, run
 from monitor_quota import AgyAccessError, Bucket, load_agy
 
 
@@ -22,6 +22,38 @@ class MorningQuotaTest(unittest.TestCase):
     ok = slot + 22.75
     old_reset = slot + WINDOW + 8
     new_reset = old_reset + 11
+
+    def test_live_catalog_selects_gemini_low_after_flash_retires(self):
+        listing = (b'claude-test-low\tClaude Test (Low)\n'
+                   b'gemini-orchestrator\tOrchestrator (Test)\n'
+                   b'gemini-test-high\tGemini Test (High)\n'
+                   b'gemini-test-low\tGemini Test (Low)\n')
+        result = subprocess.CompletedProcess([], 0, listing)
+        with patch('agy_quota_trigger.run_agy_query', return_value=result) as query, patch.dict(os.environ, TASK_MONITOR_QUOTA_MODEL=''):
+            self.assertEqual(quota_model(), 'gemini-test-low')
+            query.assert_called_once_with(['models'])
+            result.stdout += b'gemini-flash-low\tGemini Flash (Low)\n'
+            self.assertEqual(quota_model(), 'gemini-flash-low')
+            os.environ['TASK_MONITOR_QUOTA_MODEL'] = 'gemini-test-high'
+            self.assertEqual(quota_model(), 'gemini-test-high')
+            os.environ['TASK_MONITOR_QUOTA_MODEL'] = 'gemini-retired'
+            with self.assertRaisesRegex(QuotaModelError, 'gemini-retired'):
+                quota_model()
+
+    def test_catalog_failure_before_dispatch_leaves_slot_retryable(self):
+        row = Bucket('Gemini', '5 小时', '90%', self.slot + WINDOW)
+        with (TemporaryDirectory() as tmp, closing(open_db(Path(tmp))) as db,
+              patch('agy_quota_trigger.quota_model', side_effect=[QuotaModelError('catalog unavailable'), 'gemini-test-low']),
+              patch('agy_quota_trigger.bridge', new_callable=AsyncMock) as dispatch):
+            for expected in (None, 0, 0):
+                if expected is None:
+                    with self.assertRaises(QuotaModelError):
+                        run(db, now=lambda:self.sent, sleep=lambda _: None, read=lambda:row)
+                    self.assertEqual(db.execute('SELECT sent,status FROM runs').fetchone(), (None, '模型未就绪，未投递'))
+                    dispatch.assert_not_called()
+                else:
+                    self.assertEqual(run(db, now=lambda:self.sent, sleep=lambda _: None, read=lambda:row), expected)
+            dispatch.assert_awaited_once_with('gemini-test-low')
 
     def test_background_reads_do_not_offer_interactive_login(self):
         denied = subprocess.CompletedProcess([], 1, b'', b"Error: authentication required. Run 'agy' to log in.")
@@ -177,7 +209,7 @@ class BridgeDeadlineTest(unittest.IsolatedAsyncioTestCase):
               patch('agy_quota_trigger.bridge_config', return_value={'command':'fixture'}),
               patch('agy_quota_trigger.stdio_client', return_value=streams),
               patch('agy_quota_trigger.ClientSession', return_value=context)):
-            await bridge()
+            await bridge('gemini-test-low')
             self.assertEqual(session.call_tool.await_args.args[1]['working_dir'], str(Path(tmp) / 'workspace'))
             self.assertTrue((Path(tmp) / 'workspace').is_dir())
         session.call_tool.assert_awaited_once()

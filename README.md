@@ -74,7 +74,7 @@ Antigravity 提供 `sandbox` 参数，各 CLI 支持 `add_dirs`。Codex 的 fast
 
 DSH 是可选集成。已启用 DSH 协作插件的机器可在安装时用 `-DshManifest` 指向其现有 MCP 清单。Codex 和 Gemini 可通过 `dsh_agent` 派单、`dsh_result` 读回执。三端接入可再传 `-DshRoot` 指向兼容的 DSH 安装目录；安装器核对已启用的插件、备份并登记宿主的项目工具与反向派单入口。宿主重载后可调用 Codex 和 Antigravity。DSH 端依赖宿主插件版本。
 
-桌面快捷方式可在安装时加 `-CreateShortcut` 创建。订阅额度采样默认开启。完整安装到默认用户配置时，安装器为 configured 提供方注册北京时间 08、13、18、23 点的五小时额度任务。每个时段最多发出一次真实模型调用。若调用前窗口已开启，任务收到 OK 后记录“窗口已开启，调用成功”；同一时段再次启动会复用已记录的结果。使用独立配置进行验收会跳过计划任务注册。旧计划仍启用时由旧计划继续执行；准备交接时，停用旧计划后运行 `.\install_agy_quota_task.ps1`。可用 `TASK_MONITOR_QUOTA_MODEL` 选择模型、`-SubscriptionQuota 0` 关闭采样和触发，或用 `.\install_agy_quota_task.ps1 -Uninstall` 移除公开版计划。
+桌面快捷方式可在安装时加 `-CreateShortcut` 创建。订阅额度采样默认开启。完整安装到默认用户配置时，安装器为 configured 提供方注册北京时间 08、13、18、23 点的五小时额度任务。每个时段最多发出一次真实模型调用。若调用前窗口已开启，任务收到 OK 后记录“窗口已开启，调用成功”；同一时段再次启动会复用已记录的结果。使用独立配置进行验收会跳过计划任务注册。旧计划仍启用时由旧计划继续执行；准备交接时，停用旧计划后运行 `.\install_agy_quota_task.ps1`。任务在投递前从当前 CLI 列表选择 Gemini 模型，优先选择低推理档位，同档优先 Flash。可用 `TASK_MONITOR_QUOTA_MODEL` 指定列表中的模型、`-SubscriptionQuota 0` 关闭采样和触发，或用 `.\install_agy_quota_task.ps1 -Uninstall` 移除公开版计划。
 
 ## 数据与卸载
 
