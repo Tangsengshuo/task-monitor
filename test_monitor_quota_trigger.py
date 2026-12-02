@@ -5,6 +5,7 @@ __author__ = 'Task Monitor contributors'
 from contextlib import closing
 from datetime import datetime
 from pathlib import Path
+import os
 import subprocess
 from tempfile import TemporaryDirectory
 import unittest
@@ -24,9 +25,9 @@ class MorningQuotaTest(unittest.TestCase):
 
     def test_background_reads_do_not_offer_interactive_login(self):
         denied = subprocess.CompletedProcess([], 1, b'', b"Error: authentication required. Run 'agy' to log in.")
-        with patch('monitor_quota.executable', return_value='agy'), patch('monitor_quota.subprocess.run', return_value=denied) as call:
+        with patch('monitor_agy_login.ready',return_value=True), patch('monitor_agy_login.remember_denial'), patch('monitor_quota.executable', return_value='agy'), patch('monitor_quota.subprocess.run', return_value=denied) as call:
             for command in ('usage','credits'):
-                with self.assertRaisesRegex(AgyAccessError, '需要登录'):
+                with self.assertRaisesRegex(AgyAccessError, '等待反重力 CLI 登录'):
                     load_agy(command)
                 self.assertEqual(call.call_args.kwargs['creationflags'], getattr(subprocess,'DETACHED_PROCESS',0))
                 self.assertEqual(call.call_args.kwargs['input'], b'')
@@ -34,7 +35,7 @@ class MorningQuotaTest(unittest.TestCase):
     def test_explicit_region_denial_is_preserved_from_nonzero_cli_exit(self):
         result = subprocess.CompletedProcess([], 1, stdout=b'{"status":"ERROR","error":"Eligibility check failed: '
             b'Your current account is not eligible for Antigravity, because it is not currently available in your location."}')
-        with patch('monitor_quota.executable', return_value='agy'), patch('monitor_quota.subprocess.run', return_value=result):
+        with patch('monitor_agy_login.ready',return_value=True), patch('monitor_quota.executable', return_value='agy'), patch('monitor_quota.subprocess.run', return_value=result):
             with self.assertRaisesRegex(AgyAccessError, '当前地区不受支持'):
                 load_agy('usage')
 
@@ -53,6 +54,28 @@ class MorningQuotaTest(unittest.TestCase):
                 self.assertEqual(run(db, now=now, sleep=lambda _: None, read=lambda: before, send=send), 0)
             send.assert_called_once()
             self.assertIsNone(db.execute('SELECT detail FROM runs').fetchone()[0])
+
+    @unittest.skipUnless(os.name == 'nt','Windows quota background checks')
+    def test_no_cli_until_a_new_login_is_observed(self):
+        import monitor_agy_login
+        with TemporaryDirectory() as tmp, patch('monitor_agy_login.state_path',return_value=Path(tmp)/'state'), \
+                patch('monitor_agy_login.credential_time',return_value=0) as credential, \
+                patch('monitor_agy_login.log_event',return_value=-100) as event, \
+                patch('monitor_quota.subprocess.run') as launch:
+            for command in ('usage','credits'):
+                with self.assertRaises(AgyAccessError):
+                    load_agy(command)
+            event.return_value=0  # New CLI log, but login still in progress.
+            self.assertFalse(monitor_agy_login.ready())
+            credential.return_value=80  # Unchanged stale credential.
+            self.assertFalse(monitor_agy_login.ready())
+            launch.assert_not_called()
+            credential.return_value=110
+            self.assertTrue(monitor_agy_login.ready())
+            event.return_value=-120
+            self.assertFalse(monitor_agy_login.ready())
+            event.return_value=130
+            self.assertTrue(monitor_agy_login.ready())
 
     def replay(self, reset, delayed=False):
         # The quota query finishes later than the model call.

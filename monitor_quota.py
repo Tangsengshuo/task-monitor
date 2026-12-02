@@ -10,6 +10,7 @@ import shutil
 import subprocess
 import threading
 import time
+import monitor_agy_login
 
 
 @dataclass(frozen=True)
@@ -173,6 +174,12 @@ class AgyAccessError(RuntimeError):
 
 
 def load_agy(command):
+    try:
+        ready = monitor_agy_login.ready()
+    except OSError as exc:
+        raise AgyAccessError('无法确认反重力 CLI 登录状态') from exc
+    if not ready:
+        raise AgyAccessError('等待反重力 CLI 登录')
     # On Windows the CLI's self-updater opens a separate terminal during background polls.
     env = {**os.environ, 'AGY_CLI_DISABLE_AUTO_UPDATE': 'true'} if os.name == 'nt' else None
     # CREATE_NO_WINDOW still gives a Windows console app a usable CONIN$. With
@@ -181,7 +188,11 @@ def load_agy(command):
                             input=b'', capture_output=True, timeout=25,
                             creationflags=getattr(subprocess, 'DETACHED_PROCESS', 0), env=env)
     if result.returncode and b'authentication required' in (result.stdout + (result.stderr or b'')).lower():
-        raise AgyAccessError('反重力 CLI 需要登录')
+        try:
+            monitor_agy_login.remember_denial()
+        except OSError:
+            pass  # The CLI log also records this denial.
+        raise AgyAccessError('等待反重力 CLI 登录')
     try:
         packet = json.loads(result.stdout)
     except (ValueError, UnicodeError):
