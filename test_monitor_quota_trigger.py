@@ -32,6 +32,27 @@ class MorningQuotaTest(unittest.TestCase):
                 self.assertEqual(call.call_args.kwargs['creationflags'], getattr(subprocess,'DETACHED_PROCESS',0))
                 self.assertEqual(call.call_args.kwargs['input'], b'')
 
+    @unittest.skipUnless(os.name == 'nt', 'Windows quota profile')
+    def test_quota_reads_use_a_private_home_and_workspace(self):
+        with TemporaryDirectory() as tmp, patch.dict(os.environ, LOCALAPPDATA=tmp,
+                ANTIGRAVITY_GEMINI_DIR='shared', ANTIGRAVITY_CONFIG_REL_DIR='shared',
+                ANTIGRAVITY_APP_DATA_DIR='shared'), patch('monitor_agy_login.ready', return_value=True), \
+                patch('monitor_quota.subprocess.run') as launch:
+            for command in ('usage', 'credits'):
+                reply = ('{"status":"SUCCESS","command":{"name":"%s","data":{}}}' % command).encode()
+                launch.return_value = subprocess.CompletedProcess([], 0, reply, b'')
+                load_agy(command)
+                options = launch.call_args.kwargs
+                profile = Path(tmp) / 'TaskMonitor' / 'quota-cli'
+                self.assertTrue(profile.is_dir())
+                self.assertEqual(options['cwd'], profile)
+                env = options['env']
+                self.assertEqual((env['HOME'], env['USERPROFILE']), (str(profile), str(profile)))
+                self.assertEqual(env['AGY_CLI_DISABLE_AUTO_UPDATE'], 'true')
+                for key in ('ANTIGRAVITY_GEMINI_DIR', 'ANTIGRAVITY_CONFIG_REL_DIR', 'ANTIGRAVITY_APP_DATA_DIR'):
+                    self.assertNotIn(key, env)
+                    self.assertEqual(os.environ[key], 'shared')
+
     def test_explicit_region_denial_is_preserved_from_nonzero_cli_exit(self):
         result = subprocess.CompletedProcess([], 1, stdout=b'{"status":"ERROR","error":"Eligibility check failed: '
             b'Your current account is not eligible for Antigravity, because it is not currently available in your location."}')

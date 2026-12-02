@@ -180,13 +180,21 @@ def load_agy(command):
         raise AgyAccessError('无法确认反重力 CLI 登录状态') from exc
     if not ready:
         raise AgyAccessError('等待反重力 CLI 登录')
-    # On Windows the CLI's self-updater opens a separate terminal during background polls.
-    env = {**os.environ, 'AGY_CLI_DISABLE_AUTO_UPDATE': 'true'} if os.name == 'nt' else None
+    env = None
+    cwd = None
+    if os.name == 'nt':
+        # agy discovers MCP servers in both the user's profile and the workspace.
+        # A detached agy can still launch console-mode MCP children on the desktop.
+        cwd = Path(os.environ['LOCALAPPDATA']) / 'TaskMonitor' / 'quota-cli'
+        cwd.mkdir(parents=True, exist_ok=True)
+        env = dict(os.environ, USERPROFILE=str(cwd), HOME=str(cwd), AGY_CLI_DISABLE_AUTO_UPDATE='true')
+        for key in ('ANTIGRAVITY_GEMINI_DIR', 'ANTIGRAVITY_CONFIG_REL_DIR', 'ANTIGRAVITY_APP_DATA_DIR'):
+            env.pop(key, None)
     # CREATE_NO_WINDOW still gives a Windows console app a usable CONIN$. With
     # no controlling console, agy can silently authenticate but cannot prompt.
     result = subprocess.run([executable('agy'), '-p', '/' + command, '--output-format', 'json'],
                             input=b'', capture_output=True, timeout=25,
-                            creationflags=getattr(subprocess, 'DETACHED_PROCESS', 0), env=env)
+                            creationflags=getattr(subprocess, 'DETACHED_PROCESS', 0), env=env, cwd=cwd)
     if result.returncode and b'authentication required' in (result.stdout + (result.stderr or b'')).lower():
         try:
             monitor_agy_login.remember_denial()

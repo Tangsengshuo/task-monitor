@@ -50,7 +50,7 @@ def saved_answer(row):
         return None
     try:
         cwd, path = routes.codex_thread(row["peer"])
-        if os.path.normcase(routes.directory(cwd)) != os.path.normcase(row["cwd"]):
+        if os.path.normcase(routes.directory(cwd)) != os.path.normcase(routes.directory(row["cwd"])):
             return None
         turn = None
         matches = set()

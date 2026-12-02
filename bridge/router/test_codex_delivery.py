@@ -62,5 +62,9 @@ class CodexDeliveryTests(unittest.IsolatedAsyncioTestCase):
         with patch.object(routes,"codex_thread",return_value=(self.cwd,path)):
             path.write_text("\n".join(map(json.dumps,records)),encoding="utf8")
             self.assertEqual(codex_delivery.saved_answer(row),"right")
+            alias = dict(row, cwd=os.path.join(self.cwd, "."))
+            self.assertEqual(codex_delivery.saved_answer(alias),"right")
+            other = dict(row, cwd=str(Path(self.cwd).parent))
+            self.assertIsNone(codex_delivery.saved_answer(other))
             path.write_text("\n".join(map(json.dumps,[*records,*turn("3","original","duplicate")])),encoding="utf8")
             self.assertIsNone(codex_delivery.saved_answer(row))
