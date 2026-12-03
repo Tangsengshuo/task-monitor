@@ -206,10 +206,15 @@ class BridgeDeadlineTest(unittest.IsolatedAsyncioTestCase):
         context = MagicMock()
         context.__aenter__.return_value = session
         with (TemporaryDirectory() as tmp, patch('agy_quota_trigger.DATA', Path(tmp)),
-              patch('agy_quota_trigger.bridge_config', return_value={'command':'fixture'}),
-              patch('agy_quota_trigger.stdio_client', return_value=streams),
+              patch.dict(os.environ, AGY_BIN=str(Path(tmp)/'obsolete'/'agy.exe'), PATH=tmp),
+              patch('agy_quota_trigger.bridge_config', return_value={'command':'fixture','env':{'AGY_BIN':os.environ['AGY_BIN']}}),
+              patch('agy_quota_trigger.stdio_client', return_value=streams) as connect,
               patch('agy_quota_trigger.ClientSession', return_value=context)):
+            current = Path(tmp) / ('agy.exe' if os.name == 'nt' else 'agy')
+            current.touch()
+            current.chmod(0o755)
             await bridge('gemini-test-low')
+            self.assertEqual(Path(connect.call_args.args[0].env['AGY_BIN']), current.resolve())
             self.assertEqual(session.call_tool.await_args.args[1]['working_dir'], str(Path(tmp) / 'workspace'))
             self.assertTrue((Path(tmp) / 'workspace').is_dir())
         session.call_tool.assert_awaited_once()

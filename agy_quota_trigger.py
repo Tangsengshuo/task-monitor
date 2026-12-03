@@ -19,7 +19,7 @@ import uuid
 from mcp import ClientSession, StdioServerParameters
 from mcp.client.stdio import stdio_client
 
-from monitor_quota import AgyAccessError, load_agy, run_agy_query
+from monitor_quota import AgyAccessError, executable, load_agy, run_agy_query
 
 
 BEIJING = timezone(timedelta(hours=8))
@@ -101,8 +101,12 @@ def quota_model():
 
 async def bridge(model, check=False):
     server = bridge_config()
+    # A CLI upgrade may have moved agy since bridge registration. Use the same
+    # resolver as the quota and model queries in this scheduler process.
+    env = {**os.environ, **server.get('env', {}), 'TASK_MONITOR_QUOTA_BACKGROUND':'1',
+           'AGY_BIN':str(Path(executable('agy')).resolve(strict=True))}
     params = StdioServerParameters(command=server['command'], args=server.get('args', []),
-                                   env={**os.environ, **server.get('env', {}), 'TASK_MONITOR_QUOTA_BACKGROUND':'1'}, cwd=server.get('cwd'))
+                                   env=env, cwd=server.get('cwd'))
     async with asyncio.timeout(CLI_TIMEOUT + 60), stdio_client(params, errlog=sys.stderr) as streams, ClientSession(*streams) as client:
         await client.initialize()
         if check:
