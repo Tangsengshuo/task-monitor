@@ -228,7 +228,8 @@ async def dispatch(provider, options, peer, env):
         args += ["--model", selected]
     with tempfile.TemporaryFile() as out, tempfile.TemporaryFile() as err:
         flags = getattr(subprocess, "CREATE_NO_WINDOW", 0)
-        if provider == "Gemini" and env.get("TASK_MONITOR_QUOTA_BACKGROUND") == "1":
+        quota_probe = provider == "Gemini" and env.get("TASK_MONITOR_QUOTA_BACKGROUND") == "1"
+        if quota_probe:
             flags = getattr(subprocess, "DETACHED_PROCESS", 0)
         try:
             proc = await asyncio.create_subprocess_exec(*args, cwd=cwd, env=env,
@@ -238,7 +239,7 @@ async def dispatch(provider, options, peer, env):
             raise BeforeSend(f"Cannot start {provider} CLI: {exc}") from exc
         try:
             with live_jobs.observe(proc.pid, options["task"], options.get("model", ""),
-                                   provider == "Gemini" and env.get("BRIDGE_CLIENT") == "Codex"):
+                                   provider == "Gemini" and env.get("BRIDGE_CLIENT") == "Codex" and not quota_probe):
                 await asyncio.wait_for(proc.communicate(data), timeout)
         except (TimeoutError, asyncio.CancelledError) as exc:
             stop_tree(proc)

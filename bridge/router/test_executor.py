@@ -62,6 +62,17 @@ class ExecutorTests(unittest.IsolatedAsyncioTestCase):
             with self.assertRaises(ValueError):
                 executor.receipt("Gemini",payload,self.peer)
 
+    async def test_quota_probe_still_returns_receipt_without_live_card(self):
+        events = [{"event":"init", "conversation_id":self.peer},
+                  {"event":"result", "result":{"status":"SUCCESS","conversation_id":self.peer,"response":"OK"}}]
+        program = "import sys; sys.stdin.buffer.read(); print(sys.argv[1])"
+        argv = [sys.executable, "-c", program, "\n".join(map(json.dumps, events))]
+        with patch.object(executor, "invocation", return_value=(argv,b"OK")), patch.object(executor.live_jobs, "observe") as observe:
+            for flag, visible in (("1",False), ("0",True)):
+                env = dict(os.environ, BRIDGE_CLIENT="Codex", TASK_MONITOR_QUOTA_BACKGROUND=flag)
+                self.assertEqual(await executor.dispatch("Gemini", self.options, None, env), (self.peer,"OK"))
+                self.assertEqual(observe.call_args.args[-1], visible)
+
     async def test_child_cwd_unicode_stdin_and_verified_codex_receipt(self):
         program = ("import sys,os,json; text=sys.stdin.buffer.read().decode();"
                    "events=[dict(type='thread.started',thread_id=sys.argv[1]),"

@@ -24,6 +24,33 @@ def child(prompt="相同任务"):
 
 
 class CorrelationTests(unittest.TestCase):
+    def test_quota_workspace_hidden_in_live_snapshot_and_persisted_history(self):
+        import monitor_agy
+        from monitor_archive import History
+        from unittest.mock import patch
+        from urllib.parse import quote
+
+        with tempfile.TemporaryDirectory() as folder, patch.dict("os.environ", LOCALAPPDATA=folder):
+            base = Path(folder)
+            work = base / "AntigravityQuotaTrigger" / "workspace"
+            uri = work.as_uri()
+            if work.drive:
+                uri = uri.replace(work.drive, quote(work.drive, safe=""))
+            self.assertEqual(Path(monitor_agy.workspace(json.dumps([uri]))), work)
+            def row(key, target, cwd, prompt="只回复 OK"):
+                return dict(task(key, prompt), id=key, target=target, cwd=str(cwd), child_id=key)
+            probes = [row("bridge", GEMINI, work), row("journal", "agy_cli", work),
+                      row("legacy", GEMINI, Path(tempfile.gettempdir()) / "agy-quota-example")]
+            if work.drive:
+                probes.append(row("old-uri", "agy_cli", chr(92) + str(work)))
+            normal = [row("manual", GEMINI, base / "project"), row("other", GEMINI, work, "检查日志"),
+                      row("unknown", GEMINI, ""), row("reverse", CODEX, work)]
+            archive = base / "history.sqlite3"
+            History(archive).merge(probes + normal)
+            for snapshot in (probes + normal, History(archive).merge([])):
+                self.assertEqual({t["id"] for t in monitor_agy.visible_tasks(snapshot)}, {t["id"] for t in normal})
+            self.assertEqual(len(History(archive).merge([])), len(probes + normal))
+
     def test_requested_and_reported_are_independent(self):
         t = task(model="requested")
         associate([t],[child()],1004)

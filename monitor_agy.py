@@ -93,21 +93,31 @@ def workspace(raw):
         uri = urlsplit(uris[0])
         if uri.scheme == "file":
             prefix = "//" + uri.netloc if uri.netloc and uri.netloc != "localhost" else ""
-            return str(Path(url2pathname(prefix + uri.path)))
+            # Older Windows url2pathname versions parse the drive before unquoting it.
+            path = re.sub(r"^/([a-zA-Z])%3[aA](?=/|$)", r"/\1:", uri.path) if not prefix else uri.path
+            return str(Path(url2pathname(prefix + path)))
     except (ValueError, TypeError, OSError):
         pass
     return ""
 
 
+def quota_probe(prompt, cwd):
+    """Recognize the scheduler's brief only in its dedicated current or legacy workspace."""
+    if (prompt or "").strip().removeprefix("/plan ") != "只回复 OK" or not cwd:
+        return False
+    # History from older builds may contain a stray slash before a Windows drive.
+    path = os.path.normpath(cwd).removeprefix("\\\\?\\")
+    folder = Path(re.sub(r"^[\\/]([a-zA-Z]:[\\/])", r"\1", path))
+    local = os.environ.get("LOCALAPPDATA")
+    return bool(local and folder == Path(local) / "AntigravityQuotaTrigger/workspace") or (
+        folder.name.startswith("agy-quota-") and folder.parent == Path(tempfile.gettempdir())
+    )
+
+
 def task_card(turn, cwd, session_state, last_turn, now):
     started, updated = turn["start"], turn["updated"]
     prompt = turn["prompt"]
-    # The monitor's own scheduled quota probe also writes a CLI transcript.
-    folder = Path(cwd)
-    local = os.environ.get("LOCALAPPDATA")
-    if prompt == "只回复 OK" and (
-            (local and folder == Path(local) / "AntigravityQuotaTrigger/workspace") or
-            (folder.name.startswith("agy-quota-") and folder.parent == Path(tempfile.gettempdir()))):
+    if quota_probe(prompt, cwd):
         return None
     end = turn["reply_time"]
     activity = "agy 已记录请求，等待执行结果"
@@ -146,4 +156,6 @@ def visible_tasks(tasks):
                    if task["started"] - 1 <= t["started"] <= deadline + 1]
         if len(matches) == 1:
             claimed.add(matches[0]["id"])
-    return [task for task in tasks if task["id"] not in claimed]
+    return [task for task in tasks if task["id"] not in claimed
+            and not (task.get("target") in ("agy_cli", "antigravity_agent")
+                     and quota_probe(task.get("prompt"), task.get("cwd")))]

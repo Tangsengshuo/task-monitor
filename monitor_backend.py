@@ -608,6 +608,8 @@ class Monitor:
                 turns = self._cached(path, gemini_children)
                 cwd, state = metadata.get(path.parents[2].name, ("", ""))
                 for turn in turns:
+                    if monitor_agy.quota_probe(turn["prompt"], cwd):
+                        continue
                     children.append(dict(turn, cwd=cwd))
                     if turn["updated"] >= cutoff:
                         card = monitor_agy.task_card(turn, cwd, state, turn is turns[-1], now)
