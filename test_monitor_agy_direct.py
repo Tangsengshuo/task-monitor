@@ -242,6 +242,17 @@ class BridgeMergeTests(AgyDirectCase):
 
 
 class BridgeIdentityTests(AgyDirectCase):
+    def test_archived_exact_match_never_hides_a_later_identical_prompt(self):
+        from monitor_agy import visible_tasks
+        host = dict(id="host", target="antigravity_agent", verified_peer="session", prompt="repeat",
+                    started=100, end=108, agy_turn_id="agy/session/1")
+        direct = dict(id="agy/session/2", target="agy_cli", child_id="session", prompt="repeat", started=107)
+        self.assertEqual(visible_tasks([host,direct]), [host,direct])
+        host.pop("agy_turn_id")
+        other = dict(host,id="other")
+        self.assertEqual(visible_tasks([host,other,direct]), [host,other,direct])
+        self.assertEqual(visible_tasks([host,direct]), [host])
+
     def test_identical_prompts_keep_the_unbridged_session_card(self):
         # Both turns fall inside the bridge window, so only the reported session can
         # tell which card the dispatch owns.

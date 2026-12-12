@@ -31,21 +31,29 @@ class CodexCommands:
     def update(self, db, low, high):
         columns = "rowid,thread_id,turn_id,created_at_ms,started_at_ms,completed_at_ms,item_json"
         query = f"SELECT {columns} FROM thread_items WHERE item_type='commandExecution' AND "
-        rows = db.execute(query + "rowid>? AND rowid<=? AND json_extract(item_json,'$.command') LIKE '%agy%'",
+        rows = db.execute(query + "rowid>? AND rowid<=? AND json_valid(item_json) "
+                          "AND json_extract(item_json,'$.command') LIKE '%agy%'",
                           (low, high)).fetchall()
         for key in tuple(self.pending):
-            rows.extend(db.execute(query + "rowid=?", (key,)))
+            row = db.execute(query + "rowid=? AND json_valid(item_json)", (key,)).fetchone()
+            if row:
+                rows.append(row)
         for key, thread, turn, created, started, ended, raw in rows:
             item = json.loads(raw)
-            cmd = item.get("command") or ""
+            if not isinstance(item, dict) or not isinstance(item.get("command"), str):
+                continue
+            cmd = item["command"]
             if not (re.search(r"(?i)\bagy(?:\.exe|\.cmd)?\b", cmd) and
                     re.search(r"(?i)(?:--print\b|--prompt\b|(?<!\w)-p\b|--input-format\b)", cmd)):
+                continue
+            if not isinstance(started or created, (int, float)):
                 continue
             start = (started or created)/1000
             running = item.get("status") in ("inProgress", "running")
             end = ended/1000 if ended else None
             if end is None and not running:
-                end = start + (item.get("durationMs") or 0)/1000
+                duration = item.get("durationMs")
+                end = start + (duration/1000 if isinstance(duration, (int, float)) else 0)
             self.commands[key] = (thread, turn, start, end, " ".join(cmd.split()))
             if end is not None:
                 self.pending.discard(key)
@@ -146,16 +154,19 @@ def visible_tasks(tasks):
     for task in tasks:
         if task.get("target") == "agy_cli":
             direct.setdefault((task["child_id"], task["prompt"].strip()), []).append(task)
-    claimed = {t["agy_turn_id"] for t in tasks if t.get("agy_turn_id")}
+    claimed = {t["agy_turn_id"] for t in tasks if t.get("agy_turn_id") and t.get("target") == "antigravity_agent"}
+    candidates = {}
     for task in tasks:
-        if task.get("target") != "antigravity_agent":
+        if task.get("target") != "antigravity_agent" or task.get("agy_turn_id"):
             continue
         peer = task.get("verified_peer") or task.get("child_id")
         deadline = task.get("end") or task["started"] + max(1800, task.get("timeout") or 0) + 60
         matches = [t for t in direct.get((peer, task["prompt"].strip()), ())
                    if task["started"] - 1 <= t["started"] <= deadline + 1]
         if len(matches) == 1:
-            claimed.add(matches[0]["id"])
+            key = matches[0]["id"]
+            candidates[key] = candidates.get(key, 0) + 1
+    claimed.update(key for key, count in candidates.items() if count == 1)
     return [task for task in tasks if task["id"] not in claimed
             and not (task.get("target") in ("agy_cli", "antigravity_agent")
                      and quota_probe(task.get("prompt"), task.get("cwd")))]

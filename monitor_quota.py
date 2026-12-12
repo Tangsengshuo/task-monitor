@@ -135,7 +135,7 @@ def load_codex():
                         response = json.loads(line)
                     except ValueError:
                         continue
-                    if response.get('id') in (1, 2):
+                    if isinstance(response, dict) and response.get('id') in (1, 2):
                         replies.put(response)
             finally:
                 replies.put(None)
@@ -173,7 +173,17 @@ class AgyAccessError(RuntimeError):
     """The subscription client requires login or refused the current account or location."""
 
 
+_agy_query_lock = threading.Lock()
+
+
 def run_agy_query(args):
+    # Usage and credits share a profile. A denial on one query must be visible to
+    # the other before it checks login and starts a second CLI.
+    with _agy_query_lock:
+        return _run_agy_query(args)
+
+
+def _run_agy_query(args):
     try:
         ready = monitor_agy_login.ready()
     except OSError as exc:
@@ -195,7 +205,8 @@ def run_agy_query(args):
     result = subprocess.run([executable('agy'), *args],
                             input=b'', capture_output=True, timeout=25,
                             creationflags=getattr(subprocess, 'DETACHED_PROCESS', 0), env=env, cwd=cwd)
-    if result.returncode and b'authentication required' in (result.stdout + (result.stderr or b'')).lower():
+    output = (result.stdout + (result.stderr or b'')).lower()
+    if any(message in output for message in (b'authentication required', b'not authenticated', b'please log in to antigravity')):
         try:
             monitor_agy_login.remember_denial()
         except OSError:
@@ -211,6 +222,8 @@ def load_agy(command):
     except (ValueError, UnicodeError):
         result.check_returncode()
         raise
+    if not isinstance(packet, dict):
+        raise ValueError('客户端返回的额度格式无效')
     detail = str(packet.get('error') or '').casefold()
     if 'eligibility check failed' in detail and 'not eligible' in detail:
         reason = '当前地区不受支持' if 'not currently available in your location' in detail else '当前账号不具备使用资格'

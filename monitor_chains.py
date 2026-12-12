@@ -168,7 +168,8 @@ def attach_codex_turns(tasks, db):
         turn = matches.pop()
         parent['codex_turn'] = sid, turn
         reads = db.execute("SELECT item_json FROM thread_items WHERE thread_id=? AND turn_id=? "
-                           "AND item_type='mcpToolCall' AND ((json_extract(item_json,'$.server')='agent-bridge' "
+                           "AND item_type='mcpToolCall' AND json_valid(item_json) "
+                           "AND ((json_extract(item_json,'$.server')='agent-bridge' "
                            "AND json_extract(item_json,'$.tool')='dsh_agent') OR "
                            "(json_extract(item_json,'$.server')='deepseek-harness' AND "
                            "json_extract(item_json,'$.tool') IN ('dsh_submit','dsh_followup')))", (sid,turn))

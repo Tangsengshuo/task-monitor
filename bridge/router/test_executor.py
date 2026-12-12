@@ -18,6 +18,18 @@ class ExecutorTests(unittest.IsolatedAsyncioTestCase):
         self.project = self.enterContext(tempfile.TemporaryDirectory())
         self.options = {"task":"first line\n第二行", "working_dir":self.project, "timeout_seconds":5}
 
+    async def test_cli_failure_exposes_a_safe_reason_without_retry(self):
+        failure = {"type":"turn.failed", "error":{"message":
+            "The 'gpt-6.3-astra' model is not supported when using Codex with a ChatGPT account. PRIVATE"}}
+        program = "import sys; print(sys.argv[1]); print('PRIVATE',file=sys.stderr); sys.exit(1)"
+        args = [sys.executable, "-c", program, json.dumps(failure)]
+        with patch.object(executor, "invocation", return_value=(args,b"")) as invoke:
+            with self.assertRaisesRegex(ValueError, "不支持模型 gpt-6.3-astra") as exc:
+                await executor.dispatch("Codex", self.options, None, dict(os.environ))
+            self.assertNotIsInstance(exc.exception, executor.BeforeSend)
+            self.assertNotIn("PRIVATE", str(exc.exception))
+            invoke.assert_called_once()
+
     def test_only_the_previous_bundled_cli_follows_an_installed_upgrade(self):
         root = Path(self.project)
         old = codex_runtime.package_dir(root, "0.171.0-win32-x64") / codex_runtime.EXE_PATH

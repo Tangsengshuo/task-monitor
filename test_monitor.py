@@ -56,6 +56,15 @@ class CorrelationTests(unittest.TestCase):
         associate([t],[child()],1004)
         self.assertEqual((t["requested_model"],t["reported_model"]),("requested","reported"))
 
+    @unittest.skipUnless(Path.cwd().drive, "Windows long path prefixes")
+    def test_extended_workspace_paths_match_only_the_same_project(self):
+        for folder, extended in [(r"C:\Projects\One", r"\\?\C:\projects\one"),
+                                 (r"\\server\share\One", r"\\?\UNC\server\share\One")]:
+            a = dict(task("A"), cwd=folder)
+            b = dict(task("B"), cwd=folder+"2")
+            associate([a, b], [dict(child(), cwd=extended)], 1004)
+            self.assertEqual((a["reported_model"], b["reported_model"]), ("reported", ""))
+
     def test_simultaneous_identical_tasks_do_not_exchange_models(self):
         a,b = task("A"),task("B")
         associate([a,b],[child(),child()],1004)
@@ -227,6 +236,70 @@ class SourcesTests(unittest.TestCase):
         p = self.log("rollout",[first])
         self.assertIsNone(codex_child(p,{"T"}))
 
+    def test_cross_day_resume_uses_the_matching_turn_model_and_events(self):
+        sid = str(uuid.uuid4())
+        earlier = "2025-01-02T08:00:00Z"
+        path = self.log(".codex/sessions/2025/01/02/rollout-old.jsonl", [
+            dict(type="session_meta",timestamp=earlier,payload=dict(source="exec",id=sid)),
+            dict(type="event_msg",timestamp=earlier,payload=dict(type="task_started")),
+            dict(type="turn_context",payload=dict(model="old-model")),
+            dict(type="response_item",payload=dict(type="message",role="user",content=[dict(text="repeat")])),
+            dict(type="event_msg",timestamp=earlier,payload=dict(type="task_complete",last_agent_message="first")),
+            dict(type="event_msg",timestamp=self.when,payload=dict(type="task_started")),
+            dict(type="turn_context",payload=dict(model="gpt-6.3-astra")),
+            dict(type="response_item",payload=dict(type="message",role="user",content=[dict(text="repeat")])),
+            dict(type="response_item",timestamp=self.when,payload=dict(type="function_call",name="lookup")),
+            dict(type="event_msg",timestamp=self.when,payload=dict(type="task_complete",last_agent_message="second")),
+            dict(type="event_msg",timestamp=self.when,payload=dict(type="task_started")),
+            dict(type="turn_context",payload=dict(model="next-model")),
+        ])
+        with closing(sqlite3.connect(self.home/".codex/state_5.sqlite")) as db, db:
+            db.execute("CREATE TABLE threads(id,rollout_path)")
+            db.execute("INSERT INTO threads VALUES(?,?)", (sid,str(path)))
+        call = dict(name="call_mcp_tool", args=dict(ServerName="agent-bridge", ToolName=CODEX,
+                    Arguments=json.dumps(dict(task="repeat"))))
+        self.log(".gemini/antigravity/brain/chat/.system_generated/logs/transcript_full.jsonl", [
+            dict(type="PLANNER_RESPONSE",step_index=1,created_at=self.when,tool_calls=[None,call]),
+            dict(type="GENERIC",status="DONE",content="unrelated"),
+            dict(type="GENERIC",status="DONE",created_at=self.when,
+                 content=f"[codex_agent | ok]\r\nconversation_id={sid}\r\n\r\nsecond")])
+        monitor = Monitor(self.home)
+        for _ in range(2):
+            row, = monitor.snapshot()
+            self.assertEqual(row["reported_model"], "gpt-6.3-astra")
+            self.assertEqual(row["child_id"],sid)
+            self.assertEqual([e["text"] for e in row["events"]].count("调用 lookup"),1)
+            self.assertNotIn("first",row["result"])
+
+    def test_invalid_item_cannot_block_later_calls_and_plain_text_receipts(self):
+        monitor = Monitor(self.home)
+        monitor.history_file.parent.mkdir()
+        now = int(time.time()*1000)
+        with closing(sqlite3.connect(monitor.history_file)) as db, db:
+            db.execute("CREATE TABLE thread_items(thread_id,turn_id,item_id,created_at_ms,started_at_ms,completed_at_ms,item_json,item_type)")
+            for i,kind in enumerate(("commandExecution","agentMessage","mcpToolCall")):
+                db.execute("INSERT INTO thread_items VALUES('host','t',?,?,?,?,?,?)", (i,now,now,now,"{",kind))
+            call = dict(server="agent-bridge", tool=GEMINI, arguments=dict(task="again"),
+                        status="completed", result="answer")
+            db.execute("INSERT INTO thread_items VALUES('host','t','ok',?,?,?,?, 'mcpToolCall')",
+                       (now,now,now,json.dumps(call)))
+        row, = monitor.snapshot()
+        self.assertEqual((row["status"],row["result"]), (RETURNED,"answer"))
+
+    def test_background_timeout_uses_execution_budget_and_unconfirmed_is_not_success(self):
+        ticket = str(uuid.uuid4())
+        call = dict(name="call_mcp_tool", args=dict(ServerName="agent-bridge", ToolName=CODEX,
+                    Arguments=dict(task="work", timeout_seconds=1, execution_timeout_seconds=900)))
+        for state in ("accepted", "unconfirmed"):
+            path = self.log("brain/a/.system_generated/logs/transcript_full.jsonl", [
+                dict(type="PLANNER_RESPONSE",created_at=self.when,step_index=1,tool_calls=[call]),
+                dict(type="GENERIC",created_at=self.when,status="DONE",
+                     content=f"[codex_agent | {state}]\nbridge_delivery_id={ticket}\n\ncheck")])
+            row, = gemini_parent(path)
+            associate([row], [], row["started"]+400)
+            self.assertEqual(row["delivery_id"], ticket)
+            self.assertEqual(row["status"], "执行中" if state=="accepted" else "回执待核对")
+
     def test_gemini_ordinary_chats_and_mentions_are_not_dispatches(self):
         p = self.log("brain/one/.system_generated/logs/transcript_full.jsonl",[
             dict(type="USER_INPUT",content="请用 agent-bridge"),
@@ -328,9 +401,13 @@ class SourcesTests(unittest.TestCase):
         m.history_file.parent.mkdir()
         with closing(sqlite3.connect(m.history_file)) as db:
             db.execute("create table thread_items(thread_id,item_id,created_at_ms,started_at_ms,completed_at_ms,item_json,item_type)")
-            call = dict(server="agent-bridge",tool=GEMINI,arguments={"task":"abc"},status="inProgress")
+            call = dict(server="agent-bridge",tool=GEMINI,arguments=None,status="inProgress")
             now = int(time.time()*1000)
             db.execute("insert into thread_items values(?,?,?,?,?,?,?)",("host","call",now,now,None,json.dumps(call),"mcpToolCall"))
+            db.commit()
+            self.assertEqual(m.snapshot(), [])
+            call["arguments"] = {"task":"abc"}
+            db.execute("update thread_items set item_json=?", (json.dumps(call),))
             db.commit()
             self.assertEqual(m.snapshot()[0]["status"],"已派出")
             call.update(status="completed",result={"content":[{"type":"text","text":"[antigravity_agent | ok]\nabc"}]})

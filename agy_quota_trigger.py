@@ -199,6 +199,12 @@ def run(db, now=time.time, sleep=time.sleep, read=snapshot, send=None):
     if due > now():
         print('预计触发', stamp(due), flush=True)
         sleep(max(0, due - now()))
+        if now() >= end:
+            print('本时段已结束')
+            return 0
+        # Another launcher may have claimed the slot while this one slept.
+        if db.execute('SELECT 1 FROM runs WHERE slot=? AND sent IS NOT NULL', (slot,)).fetchone():
+            return 0
         latest = preflight()
         if latest is not None:
             before = latest

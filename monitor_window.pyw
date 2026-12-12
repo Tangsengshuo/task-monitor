@@ -107,6 +107,8 @@ STATUS_STYLES = (
     ('已派出', 'dispatched'),
     ('已排队', 'dispatched'),
     ('等待回传', 'waiting'),
+    ('等待回执', 'waiting'),
+    ('回执待核对', 'unknown'),
     ('待确认', 'unknown'),
     ('未知', 'unknown'),
     ('已取消', 'muted'),

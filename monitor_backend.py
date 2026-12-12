@@ -35,10 +35,10 @@ def stamp(value):
 def text_content(result):
     if isinstance(result, str):
         return result
-    if not isinstance(result, dict):
+    if not isinstance(result, dict) or not isinstance(result.get("content"), list):
         return ""
-    return "\n".join(c.get("text", "") for c in result.get("content", [])
-                     if isinstance(c, dict) and c.get("type") == "text")
+    return "\n".join(c["text"] for c in result["content"]
+                     if isinstance(c, dict) and c.get("type") == "text" and isinstance(c.get("text"), str))
 
 
 def records(path):
@@ -53,27 +53,38 @@ def records(path):
 
 
 def new_tasks(origin, identity, tool, args, start, thread=""):
+    if isinstance(args, str):
+        try:
+            args = json.loads(args)
+        except ValueError:
+            return []
     if not isinstance(args, dict):
         return []
     jobs = args.get("jobs", []) if tool == PARALLEL else [args]
+    if not isinstance(jobs, list):
+        return []
     tasks = []
     for index, job in enumerate(jobs):
         if not isinstance(job, dict):
             continue
         target = job.get("agent") if tool == PARALLEL else tool
-        if (origin, target) not in {("Codex", GEMINI), ("Gemini", CODEX)}:
+        if (origin, target) not in (("Codex", GEMINI), ("Gemini", CODEX)):
             continue
         prompt = job.get("task")
         if not isinstance(prompt, str):
             continue
-        request = job.get("model") or ("档位 " + job["tier"] if job.get("tier") else "")
+        request = str(job.get("model") or (f"档位 {job['tier']}" if job.get("tier") else ""))
+        background = origin == "Gemini" and tool == CODEX and not job.get("unbound")
+        timeout = job.get("execution_timeout_seconds" if background else "timeout_seconds")
+        default_timeout = 1800 if background else 300
+        timeout = min(1800, timeout) if isinstance(timeout, (int,float)) and timeout > 0 else default_timeout
         event = "发起端记录了派单"
         tasks.append(dict(id=f"{origin}/{thread}/{identity}/{index}", direction=origin+" → "+("Gemini" if target == GEMINI else "Codex"),
                           caller_session=thread, prompt=prompt, title=" ".join(prompt.split())[:90], requested_model=request,
                           reported_model="", started=start, updated=start, events=[dict(time=start,text=event)],
                           status=PENDING, activity=event, result="", target=target, index=index,
-                          cwd=job.get("working_dir") or "", end=0.0, parallel=tool == PARALLEL,
-                          timeout=job.get("timeout_seconds") or 300))
+                          cwd=str(job.get("working_dir") or ""), end=0.0, parallel=tool == PARALLEL,
+                          timeout=timeout))
     return tasks
 
 
@@ -85,8 +96,12 @@ def receipt(tasks, output, when, status="completed", error=False):
     for task in tasks:
         body = chunks.get((task["index"], task["target"]), "") if task["parallel"] and chunks else output
         first = body.strip().split("\n", 1)[0]
-        if re.match(r"^(?:codex_agent|antigravity_agent) timed out after ", first):
+        if re.match(r"^(?:(?:codex_agent|antigravity_agent) timed out after |(?:Codex|Gemini) did not finish within \d+s\.)", first):
             state = "已超时"
+        elif first == "[codex_agent | unconfirmed]":
+            state = "回执待核对"
+        elif first == "[codex_agent | rejected]":
+            state = "失败"
         elif first.startswith("antigravity_agent failed (") and re.search(r'(?m)^AGY_ERROR:.*"reason"\s*:\s*"print_timeout"', body):
             state = "已超时"
         elif first.startswith("tool call error:") and re.search(r"(?m)^\s*timed out awaiting tools/call\b", body):
@@ -158,10 +173,10 @@ def gemini_parent(path):
             if turn_tasks and r.get("status") == "DONE" and isinstance(content, str) and content.strip() and when:
                 messages.append((when, not r.get("tool_calls"), content))
             pending = []
-            for n, call in enumerate(r.get("tool_calls", [])):
-                a = call.get("args", {})
+            for n, call in enumerate(r.get("tool_calls") or []):
+                a = call.get("args") if isinstance(call, dict) else None
                 batch = []
-                if call.get("name") == "call_mcp_tool" and a.get("ServerName") == "agent-bridge":
+                if isinstance(a, dict) and call.get("name") == "call_mcp_tool" and a.get("ServerName") == "agent-bridge":
                     batch = new_tasks("Gemini", f'{r.get("step_index")}.{n}', a.get("ToolName"), a.get("Arguments"), when, path.parents[2].name)
                 pending.append(batch)
                 tasks.extend(batch)
@@ -170,7 +185,10 @@ def gemini_parent(path):
             batch = pending.pop(0)
             if not batch:
                 continue
-            content = r.get("content", "")
+            content = r.get("content") or ""
+            if not isinstance(content, str):
+                continue
+            content = content.replace("\r\n", "\n")
             header, _, body = content.partition("\n")
             end = when
             while header.startswith(("Created At: ", "Completed At: ")):
@@ -183,8 +201,8 @@ def gemini_parent(path):
             failed = r.get("status") == "ERROR"
             prefix = "parallel_agents:" if batch[0]["parallel"] else "["+CODEX+" |"
             if failed or body.startswith((prefix, CODEX+" failed (", CODEX+" timed out after ")):
-                receipt(batch, body or r.get("error", ""), end, r.get("status", ""), failed)
-                if not batch[0]["parallel"] and batch[0]["status"] == RETURNED:
+                receipt(batch, body or str(r.get("error") or ""), end, r.get("status") or "", failed)
+                if not batch[0]["parallel"] and body.startswith(prefix):
                     # Read identity only from the bridge header, never from the model answer.
                     header, separator, _ = body.partition("\n\n")
                     if separator:
@@ -192,7 +210,7 @@ def gemini_parent(path):
                             ids = re.findall(rf"(?m)^{field}=([0-9a-fA-F]{{8}}(?:-[0-9a-fA-F]{{4}}){{3}}-[0-9a-fA-F]{{12}})$", header)
                             if len(ids) == 1:
                                 batch[0][key] = ids[0].lower()
-                    if header.splitlines()[0] in ("[codex_agent | accepted]", "[codex_agent | running]") and batch[0].get("delivery_id"):
+                    if not failed and header.splitlines()[0] in ("[codex_agent | accepted]", "[codex_agent | running]") and batch[0].get("delivery_id"):
                         batch[0].update(status="执行中",activity="Codex 后台执行中",result="",end=0,background_codex=True)
                         batch[0]["events"][-1]["text"] = "Codex 后台已接单"
         elif typ == "USER_INPUT":
@@ -253,6 +271,8 @@ def gemini_turn(first, rows):
         if r.get("type") == "GENERIC" and pending:
             call, event = pending.pop(0)
             content = r.get("content") or ""
+            if not isinstance(content, str):
+                continue
             first_line = content[:100].partition("\n")[0]
             if first_line.startswith("Created At: "):
                 event["time"] = stamp(first_line[12:].strip()) or event["time"]
@@ -278,9 +298,12 @@ def gemini_turn(first, rows):
         reply_text = r.get("content") if last_reply else ""
         pending = []
         for call in r.get("tool_calls") or []:
-            name = call.get("name", "")
+            if not isinstance(call, dict):
+                pending.append(({}, {}))
+                continue
+            name = str(call.get("name") or "")
             if name == "call_mcp_tool":
-                a = call.get("args", {})
+                a = call.get("args") if isinstance(call.get("args"), dict) else {}
                 name = f'{a.get("ServerName","MCP")}/{a.get("ToolName","工具")}'
             event = dict(time=when, text="调用 "+name)
             events.append(event)
@@ -299,42 +322,74 @@ def gemini_turn(first, rows):
                 reply_time=last_reply, reply_text=reply_text, written_files=list(edits))
 
 
-def codex_child(path, prompts):
+def codex_children(path, prompts):
+    """Resumed CLI deliveries append distinct turns to the original session file."""
     rows = records(path)
     try:
         first = next(rows, {})
-        meta = first.get("payload", {})
-        if first.get("type") != "session_meta" or meta.get("source") != "exec":
-            return None
-        prompt = model = reply_text = ""
-        events = []
-        last_reply = 0
+        meta = first.get("payload")
+        if first.get("type") != "session_meta" or not isinstance(meta, dict) or meta.get("source") != "exec":
+            return []
+        matches = []
+        current = None
+        started = stamp(first.get("timestamp"))
+        model = ""
         for r in rows:
-            b = r.get("payload", {})
+            b = r.get("payload")
+            if not isinstance(b, dict):
+                continue
             typ = b.get("type")
-            if r.get("type") == "turn_context":
+            kind = r.get("type")
+            if kind == "event_msg" and typ == "task_started":
+                started = stamp(r.get("timestamp"))
+                current = None
+                model = ""
+            elif kind == "turn_context":
                 model = b.get("model") or model
-            elif typ == "message" and b.get("role") == "user":
-                msg = "\n".join(x.get("text", "") for x in b.get("content", []) if isinstance(x,dict)).strip()
-                if not prompt and msg in prompts:
-                    prompt = msg
-                elif prompt or not msg.startswith(("# AGENTS.md instructions", "<environment_context>")):
-                    break
-            elif prompt and r.get("type") == "response_item":
+                if current and model:
+                    current["model"] = model
+            elif kind == "response_item" and typ == "message" and b.get("role") == "user":
+                msg = "\n".join(x["text"] for x in b.get("content") or ()
+                                if isinstance(x, dict) and isinstance(x.get("text"), str)).strip()
+                current = None
+                if msg in prompts:
+                    current = dict(prompt=msg, start=started or stamp(r.get("timestamp")),
+                                   model=model, cwd=meta.get("cwd", ""), session=meta.get("id"),
+                                   events=[], target=CODEX, reply_time=0, reply_text="")
+                    matches.append(current)
+                if msg and not msg.startswith(("# AGENTS.md instructions", "<environment_context>")):
+                    started = 0
+            elif current and kind == "response_item":
                 when = stamp(r.get("timestamp"))
                 if typ in {"function_call", "custom_tool_call"}:
-                    events.append(dict(time=when,text="调用 "+str(b.get("name","工具"))))
+                    current["events"].append(dict(time=when,text="调用 "+str(b.get("name","工具"))))
                 elif typ == "message" and b.get("role") == "assistant":
-                    for x in b.get("content", []):
-                        if x.get("type") == "output_text":
-                            events.append(dict(time=when,text=x["text"]))
-            elif prompt and typ == "task_complete" and b.get("last_agent_message"):
-                last_reply = stamp(r.get("timestamp"))
-                reply_text = b["last_agent_message"]
-        if prompt:
-            return dict(prompt=prompt,start=stamp(first.get("timestamp")),model=model,cwd=meta.get("cwd",""),session=meta.get("id"),events=events,target=CODEX,reply_time=last_reply,reply_text=reply_text)
+                    for x in b.get("content") or ():
+                        if isinstance(x, dict) and x.get("type") == "output_text" and isinstance(x.get("text"), str):
+                            current["events"].append(dict(time=when,text=x["text"]))
+            elif kind == "event_msg" and typ in ("task_complete", "turn_aborted"):
+                if current and typ == "task_complete" and b.get("last_agent_message"):
+                    current.update(reply_time=stamp(r.get("timestamp")), reply_text=b["last_agent_message"])
+                current = None
+                started = 0
+                model = ""
+        return matches
     finally:
         rows.close()
+
+
+def codex_child(path, prompts):
+    return next(iter(codex_children(path, prompts)), None)
+
+
+def workspace_key(folder):
+    """CLI logs may use Windows extended paths for the same desktop workspace."""
+    path = os.path.normcase(os.path.normpath(folder))
+    if os.name == "nt":
+        if path.startswith("\\\\?\\unc\\"):
+            return "\\\\" + path[8:]
+        return path.removeprefix("\\\\?\\")
+    return path
 
 
 def associate(tasks, children, now):
@@ -352,7 +407,8 @@ def associate(tasks, children, now):
             deadline = t["end"] or t["started"] + max(1800, float(t["timeout"])) + 60
             if not t["started"]-1 <= c["start"] <= deadline+1:
                 continue
-            if c["cwd"] and t["cwd"] and Path(c["cwd"]) != Path(t["cwd"]):
+            if c["cwd"] and t["cwd"] and (not isinstance(c["cwd"], (str, os.PathLike))
+                                        or workspace_key(c["cwd"]) != workspace_key(t["cwd"])):
                 continue
             matches.append(i)
             owners[i] = owners.get(i,0) + 1
@@ -485,6 +541,10 @@ class Monitor:
         columns = "rowid,thread_id,item_id,created_at_ms,started_at_ms,completed_at_ms,item_json"
         with closing(sqlite3.connect(self.history_file.as_uri()+"?mode=ro", uri=True, timeout=.25)) as db:
             db.execute("PRAGMA query_only=ON")
+            # The initial scan reads the whole client journal. This limit applies only
+            # to this short-lived, read-only connection, not the client's database.
+            if self.anchor == 0:
+                db.execute("PRAGMA mmap_size=536870912")
             db.execute("BEGIN")
             fields = {r[1] for r in db.execute("PRAGMA table_info(thread_items)")}
             columns += ",turn_id" if "turn_id" in fields else ",NULL"
@@ -496,42 +556,59 @@ class Monitor:
                 self.dsh_dispatches.clear()
             if "turn_id" in fields:
                 self.agy_commands.update(db, self.anchor, high)
-            rows = db.execute(f"SELECT {columns} FROM thread_items WHERE rowid>? AND rowid<=? AND item_type='mcpToolCall' AND (json_extract(item_json,'$.server')='agent-bridge' OR (json_extract(item_json,'$.server')='deepseek-harness' AND json_extract(item_json,'$.tool') IN ('dsh_submit','dsh_followup')))",
+            rows = db.execute(f"SELECT {columns} FROM thread_items WHERE rowid>? AND rowid<=? "
+                              "AND item_type='mcpToolCall' AND json_valid(item_json) "
+                              "AND (json_extract(item_json,'$.server')='agent-bridge' OR "
+                              "(json_extract(item_json,'$.server')='deepseek-harness' AND "
+                              "json_extract(item_json,'$.tool') IN ('dsh_submit','dsh_followup')))",
                               (self.anchor,high)).fetchall()
             inserted = {(row[1], row[2]) for row in rows}
             for thread, item in tuple(self.active):
-                row = db.execute(f"SELECT {columns} FROM thread_items WHERE thread_id=? AND item_id=?",(thread,item)).fetchone()
+                if (thread, item) in inserted:
+                    continue
+                row = db.execute(f"SELECT {columns} FROM thread_items WHERE thread_id=? AND item_id=?",
+                                 (thread,item)).fetchone()
                 if row:
                     rows.append(row)
+                else:
+                    self.active.pop((thread,item), None)
             for _,thread,item,created,start,end,raw,turn in rows:
-                b = json.loads(raw)
+                try:
+                    b = json.loads(raw)
+                except (ValueError, TypeError):
+                    continue
+                if not isinstance(b, dict) or not isinstance(start or created, (int, float)):
+                    continue
+                status = str(b.get("status") or "")
+                key = thread,item
+                running = status.lower() in {"inprogress","running","pending","started","in_progress"}
+                # Some client versions publish the tool name before its arguments.
+                if running:
+                    self.active[key] = (start or created)/1000
+                else:
+                    self.active.pop(key, None)
                 if b.get("server")=="deepseek-harness":
-                    key = thread,item
-                    if b.get("status","").lower() in {"inprogress","running","pending","started","in_progress"}:
-                        self.active[key]=(start or created)/1000
-                    else:
-                        self.active.pop(key,None)
+                    if not running:
                         entry=native_dsh_dispatch(b,thread,(start or created)/1000)
                         if entry:self.dsh_dispatches[key]=entry
                     continue
                 tasks = new_tasks("Codex",item,b.get("tool"),b.get("arguments"),(start or created)/1000,thread)
                 if not tasks:
                     continue
-                status = b.get("status","")
-                key = thread,item
-                if status.lower() in {"inprogress","running","pending","started","in_progress"}:
-                    self.active[key] = (start or created)/1000
-                else:
-                    self.active.pop(key,None)
+                if not running:
                     err = b.get("error")
-                    result = b.get("result") or {}
-                    message = text_content(result) or (str(err.get("message",err)) if isinstance(err,dict) else str(err or ""))
-                    when = end/1000 if end else (start or created)/1000 + (b.get("durationMs") or 0)/1000
+                    raw_result = b.get("result")
+                    result = raw_result if isinstance(raw_result, dict) else {}
+                    message = text_content(raw_result) or (str(err.get("message",err)) if isinstance(err,dict) else str(err or ""))
+                    duration = b.get("durationMs")
+                    elapsed = duration if isinstance(duration, (int, float)) else 0
+                    when = end/1000 if end else ((start or created) + elapsed)/1000
                     receipt(tasks,message,when,status,bool(err or result.get("isError")))
                     structured = result.get("structuredContent")
                     if len(tasks) == 1 and isinstance(structured, dict):
-                        tasks[0]["delivery_id"] = structured.get("bridge_delivery_id")
-                        tasks[0]["verified_peer"] = structured.get("conversation_id")
+                        for name, key_name in (("bridge_delivery_id","delivery_id"), ("conversation_id","verified_peer")):
+                            if isinstance(structured.get(name), str):
+                                tasks[0][key_name] = structured[name]
                     if any(t["status"] == "回执超时" for t in tasks):
                         self.active[key] = (start or created)/1000
                 for task in tasks:
@@ -552,9 +629,9 @@ class Monitor:
                     messages = []
                     for at, raw in db.execute("SELECT completed_at_ms,item_json FROM thread_items "
                             "WHERE thread_id=? AND turn_id=? AND item_type='agentMessage' "
-                            "AND completed_at_ms IS NOT NULL ORDER BY completed_at_ms,rowid", key):
+                            "AND completed_at_ms IS NOT NULL AND json_valid(item_json) ORDER BY completed_at_ms,rowid", key):
                         msg = json.loads(raw)
-                        if msg.get("phase") in ("commentary", "final_answer") and isinstance(msg.get("text"), str) and msg["text"].strip():
+                        if isinstance(msg, dict) and msg.get("phase") in ("commentary", "final_answer") and isinstance(msg.get("text"), str) and msg["text"].strip():
                             messages.append((at/1000, msg["phase"] == "final_answer", msg["text"]))
                     self.turn_cache[key] = revision, messages
                 attach_host_messages(batch, self.turn_cache[key][1])
@@ -563,12 +640,42 @@ class Monitor:
         return [t for key, batch in self.calls.items() for t in batch
                 if max(t["started"], t["updated"])>=cutoff or key in self.active or key in inserted]
 
-    def _cached(self, path, parse, args=(), signature=None):
-        stat = path.stat()
+    def _cached(self, path, parse, stat, args=(), signature=None):
         key = (stat.st_mtime_ns,stat.st_size,signature)
         if path not in self.files or self.files[path][0] != key:
             self.files[path] = key, parse(path,*args)
         return self.files[path][1]
+
+    def _codex_session_files(self, tasks):
+        # A continued chat can live in a directory months older than its new dispatch.
+        sessions = self.codex_home / "sessions"
+        paths = set()
+        known = {t["verified_peer"] for t in tasks if t.get("verified_peer")}
+        state = self.codex_home / "state_5.sqlite"
+        resolved = set()
+        if known and state.is_file():
+            try:
+                root = sessions.resolve()
+                with closing(sqlite3.connect(state.as_uri()+"?mode=ro", uri=True, timeout=.25)) as db:
+                    for sid in known:
+                        row = db.execute("SELECT rollout_path FROM threads WHERE id=?", (sid,)).fetchone()
+                        if row and row[0]:
+                            path = Path(row[0]).resolve()
+                            if path.suffix == ".jsonl" and path.is_relative_to(root) and path.is_file():
+                                paths.add(path)
+                                resolved.add(sid)
+            except (sqlite3.Error, OSError) as error:
+                self.warnings.append("Codex 会话索引暂不可读：" + str(error))
+        days = set()
+        for task in tasks:
+            if task.get("verified_peer") in resolved:
+                continue
+            day = datetime.fromtimestamp(task["started"])
+            for offset in (-1,0,1):
+                days.add((day+timedelta(days=offset)).strftime("%Y/%m/%d"))
+        for day in days:
+            paths.update((sessions/day).glob("*.jsonl"))
+        return paths
 
     def snapshot(self):
         now = time.time()
@@ -584,8 +691,9 @@ class Monitor:
             self.warnings.append("未找到反重力桌面会话记录目录")
         for path in paths.glob("*/.system_generated/logs/transcript_full.jsonl"):
             try:
-                if path.stat().st_mtime >= cutoff:
-                    parents.extend(t for t in self._cached(path,gemini_parent) if max(t["started"],t["updated"])>=cutoff)
+                stat = path.stat()
+                if stat.st_mtime >= cutoff:
+                    parents.extend(t for t in self._cached(path,gemini_parent,stat) if max(t["started"],t["updated"])>=cutoff)
             except OSError as error:
                 self.warnings.append("反重力记录暂不可读："+str(error))
         tasks = [dict(t,events=list(t["events"])) for t in parents]
@@ -603,9 +711,10 @@ class Monitor:
         children, direct = [], []
         for path in (cli/"brain").glob("*/.system_generated/logs/transcript_full.jsonl"):
             try:
-                if path.stat().st_mtime < cutoff-86400:
+                stat = path.stat()
+                if stat.st_mtime < cutoff-86400:
                     continue
-                turns = self._cached(path, gemini_children)
+                turns = self._cached(path, gemini_children, stat)
                 cwd, state = metadata.get(path.parents[2].name, ("", ""))
                 for turn in turns:
                     if monitor_agy.quota_probe(turn["prompt"], cwd):
@@ -617,42 +726,51 @@ class Monitor:
                             direct.append(card)
             except OSError as error:
                 self.warnings.append("agy 执行记录暂不可读："+str(error))
+        peers = {}
+        if self.home == Path.home():
+            from monitor_peer_history import outgoing
+            try:
+                peers = {t["delivery_id"]: t for t in outgoing(cutoff)}
+            except (OSError, ValueError, sqlite3.Error) as error:
+                self.warnings.append("桥接回执暂不可读："+str(error))
         subset = [t for t in tasks if t["target"] == CODEX]
         if subset:
+            for task in subset:
+                peer = peers.get(task.get("delivery_id"))
+                if peer and peer.get("child_id") and not task.get("verified_peer"):
+                    task["verified_peer"] = peer["child_id"]
             prompts = frozenset(t["prompt"].strip() for t in subset)
-            days = set()
-            for t in subset:
-                day = datetime.fromtimestamp(t["started"])
-                for offset in (-1,0,1):
-                    days.add((day+timedelta(days=offset)).strftime("%Y/%m/%d"))
-            files = (p for day in days for p in (self.codex_home/"sessions"/day).glob("*.jsonl"))
-            for path in files:
+            for path in self._codex_session_files(subset):
                 try:
-                    if path.stat().st_mtime >= cutoff-86400:
-                        child = self._cached(path,codex_child,(prompts,),prompts)
-                        if child:
-                            children.append(child)
+                    stat = path.stat()
+                    if stat.st_mtime >= cutoff-86400:
+                        children.extend(self._cached(path,codex_children,stat,(prompts,),prompts))
                 except OSError as error:
                     self.warnings.append("执行记录暂不可读："+str(error))
+        # The archive owns old turns after backfill. Do not retain their full
+        # event lists in the file cache for the lifetime of the desktop app.
+        self.files = {path:entry for path,entry in self.files.items()
+                      if entry[0][0] >= (cutoff-86400)*1_000_000_000}
         associate(tasks,children,now)
         for task in tasks:
             finish_timeline(task)
         dispatches = {}
         for key,row in self.dsh_dispatches.values():
             dispatches.setdefault(key,[]).append(row)
-        peers = {}
         if self.home == Path.home():
-            from monitor_peer_history import outgoing, dsh_context
+            from monitor_peer_history import dsh_context
+            tasks.extend(peers.values())
             try:
-                peers = {t["delivery_id"]: t for t in outgoing(cutoff)}
-                tasks.extend(peers.values())
                 from monitor_dsh import rows as dsh_rows
                 tasks.extend(dsh_rows(cutoff, *dsh_context(dispatches)))
-                tasks = reconcile_cards(tasks)
+            except (OSError, ValueError, ImportError, sqlite3.Error) as error:
+                self.warnings.append("DSH 记录暂不可读："+str(error))
+            tasks = reconcile_cards(tasks)
+            try:
                 from monitor_chains import attach_chains
                 attach_chains(tasks, cutoff)
             except (OSError, ValueError, ImportError, sqlite3.Error) as error:
-                self.warnings.append("DSH 记录暂不可读："+str(error))
+                self.warnings.append("任务关联暂不可读："+str(error))
         self.agy_commands.attach(direct, now)
         tasks = monitor_agy.visible_tasks([*tasks, *direct])
         try:
@@ -671,7 +789,8 @@ class Monitor:
                         corrected = True
             if corrected:
                 tasks = self.history.merge(tasks)
+            self.warnings.extend(getattr(self.history, "warnings", ()))
         except (sqlite3.Error, OSError, ValueError) as error:
             self.warnings.append("本地显示历史暂不可用："+str(error))
         attach_dsh_dispatches(tasks,dispatches)
-        return sorted(reconcile_cards(monitor_agy.visible_tasks(tasks)),key=lambda t:t["started"],reverse=True)
+        return sorted(reconcile_cards(monitor_agy.visible_tasks(tasks)),key=lambda t:t.get("started", 0),reverse=True)

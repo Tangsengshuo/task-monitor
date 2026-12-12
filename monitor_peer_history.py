@@ -8,7 +8,7 @@ import sqlite3
 
 def native_dsh_dispatch(call, owner, started):
     """Identify one accepted native submit/followup from its Codex tool receipt."""
-    if call.get("status", "").lower() not in ("completed", "done", "success") or call.get("error"):
+    if str(call.get("status") or "").lower() not in ("completed", "done", "success") or call.get("error"):
         return None
     result = call.get("result") or {}
     if not isinstance(result, dict) or result.get("isError"):
@@ -16,7 +16,8 @@ def native_dsh_dispatch(call, owner, started):
     receipt = result.get("structuredContent")
     if not isinstance(receipt, dict) or not receipt:
         try:
-            receipt = json.loads(next(c["text"] for c in result.get("content", []) if c.get("type") == "text"))
+            receipt = json.loads(next(c["text"] for c in result.get("content") or ()
+                                      if isinstance(c, dict) and c.get("type") == "text"))
         except (StopIteration, KeyError, ValueError, TypeError):
             return None
     args = call.get("arguments") or {}
@@ -70,7 +71,11 @@ def outgoing(cutoff):
         legacy = set()
         if db.execute("SELECT 1 FROM sqlite_master WHERE name='imported_deliveries'").fetchone():
             legacy = {r[0] for r in db.execute("SELECT id FROM imported_deliveries")}
-        models={i:(req,rep) for i,req,rep in db.execute("SELECT m.id,m.requested,m.reported FROM send_models m JOIN sends s ON m.id=s.id WHERE s.started>=?",(cutoff,))} if db.execute("SELECT 1 FROM sqlite_master WHERE name='send_models'").fetchone() else {}
+        models = {}
+        if db.execute("SELECT 1 FROM sqlite_master WHERE name='send_models'").fetchone():
+            models = {i:(req,rep) for i,req,rep in db.execute(
+                "SELECT m.id,m.requested,m.reported FROM send_models m JOIN sends s ON m.id=s.id "
+                "WHERE s.started>=? OR s.ended>=?", (cutoff,cutoff))}
         jobs = dict(db.execute("SELECT j.id,j.collected FROM codex_jobs j JOIN sends s ON s.id=j.id WHERE s.started>=? OR s.ended>=?",
                                (cutoff,cutoff))) if db.execute("SELECT 1 FROM sqlite_master WHERE name='codex_jobs'").fetchone() else {}
     tasks=[]

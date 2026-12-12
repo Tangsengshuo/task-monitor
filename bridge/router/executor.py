@@ -3,6 +3,7 @@ import asyncio
 import json
 import os
 from pathlib import Path
+import re
 import shutil
 import subprocess
 import sys
@@ -18,6 +19,41 @@ import live_jobs
 
 class BeforeSend(ValueError):
     """The child was never started."""
+
+
+def codex_failure(out, err, peer):
+    """Classify CLI errors without copying tool output, prompts or credentials into receipts."""
+    err.seek(0)
+    diagnostics = err.read(32768).decode("utf-8", "replace").splitlines()
+    if peer:
+        prefix = f"Error: thread/resume: thread/resume failed: thread-store conflict: thread {peer} already has an active writer"
+        if any(line.startswith(prefix) for line in diagnostics):
+            raise BeforeSend("Codex chat busy (active desktop writer). No message sent.")
+    if any(line.startswith("Error loading config.toml:") for line in diagnostics):
+        return "Codex 配置加载失败，请检查 config.toml 和桥接配置。"
+    out.seek(max(0, out.tell() - 65536))
+    for line in reversed(out.read().splitlines()):
+        try:
+            event = json.loads(line)
+        except ValueError:
+            continue
+        if not isinstance(event, dict) or event.get("type") not in ("turn.failed", "error"):
+            continue
+        error = event.get("error") or event
+        message = str(error.get("message", "") if isinstance(error, dict) else error).lower()
+        unsupported = re.search(r"the '([a-z0-9_.-]{1,80})' model is not supported", message)
+        if unsupported:
+            return f"当前 Codex CLI 或账号不支持模型 {unsupported[1]}，请核对 CLI 版本和模型权限。"
+        if any(token in message for token in ("not logged in", "please log in", "unauthorized", "refresh token")):
+            return "Codex 登录已失效，请手动重新登录。"
+        if "usage limit" in message or "quota exceeded" in message:
+            return "Codex 可用额度不足，请检查额度和刷新时间。"
+        if "rate limit" in message or "too many requests" in message:
+            return "Codex 请求受到限流。"
+        if "stream disconnected" in message or "connection reset" in message:
+            return "Codex 响应连接中断。"
+        break
+    return ""
 
 
 def cli_timeout(value, default=300):
@@ -252,11 +288,10 @@ async def dispatch(provider, options, peer, env):
                 raise TimeoutError(f"{provider} did not finish within {timeout}s. Inspect the original turn before retrying.") from exc
             raise
         if proc.returncode:
-            if provider == "Codex" and peer:
-                err.seek(0)
-                prefix = f"Error: thread/resume: thread/resume failed: thread-store conflict: thread {peer} already has an active writer"
-                if any(line.startswith(prefix) for line in err.read(32768).decode("utf-8", "replace").splitlines()):
-                    raise BeforeSend("Codex chat busy (active desktop writer). No message sent.")
+            if provider == "Codex":
+                reason = codex_failure(out, err, peer)
+                if reason:
+                    raise ValueError(reason + " 请先核对原任务再决定是否重发。")
             raise ValueError(f"{provider} CLI exited with status {proc.returncode}; inspect the original conversation before retrying.")
         if out.tell() > 32 * 1024 * 1024:
             raise ValueError("CLI receipt exceeds 32 MiB; inspect the original conversation.")

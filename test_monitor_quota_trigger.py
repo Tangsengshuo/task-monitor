@@ -64,6 +64,29 @@ class MorningQuotaTest(unittest.TestCase):
                 self.assertEqual(call.call_args.kwargs['creationflags'], getattr(subprocess,'DETACHED_PROCESS',0))
                 self.assertEqual(call.call_args.kwargs['input'], b'')
 
+    def test_logged_out_json_stops_following_credit_probe_even_on_zero_exit(self):
+        denied = subprocess.CompletedProcess([], 0, b'{"status":"ERROR","error":"Not authenticated"}')
+        with (TemporaryDirectory() as tmp, patch.dict(os.environ, LOCALAPPDATA=tmp),
+              patch('monitor_agy_login.ready', side_effect=[True, False]),
+              patch('monitor_agy_login.remember_denial') as remember,
+              patch('monitor_quota.executable', return_value='agy'),
+              patch('monitor_quota.subprocess.run', return_value=denied) as launch):
+            for command in ('usage', 'credits'):
+                with self.assertRaisesRegex(AgyAccessError, '等待反重力 CLI 登录'):
+                    load_agy(command)
+            remember.assert_called_once()
+            launch.assert_called_once()
+
+    def test_expired_slot_waking_from_sleep_does_not_launch_more_commands(self):
+        times = iter([self.slot, self.slot, self.slot, self.slot + WINDOW + 60])
+        read = Mock(return_value=Bucket('Gemini', '5 小时', '90%', self.slot+60))
+        with (TemporaryDirectory() as tmp, closing(open_db(Path(tmp))) as db,
+              patch('agy_quota_trigger.quota_model') as catalog):
+            self.assertEqual(run(db, now=lambda: next(times), sleep=lambda _: None, read=read), 0)
+            read.assert_called_once()
+            catalog.assert_not_called()
+            self.assertIsNone(db.execute('SELECT slot FROM runs').fetchone())
+
     @unittest.skipUnless(os.name == 'nt', 'Windows quota profile')
     def test_quota_reads_use_a_private_home_and_workspace(self):
         with TemporaryDirectory() as tmp, patch.dict(os.environ, LOCALAPPDATA=tmp,

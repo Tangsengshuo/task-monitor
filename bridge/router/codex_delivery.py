@@ -44,7 +44,7 @@ def lookup(ticket, sid):
         return dict(row) if row else None
 
 
-def saved_answer(row):
+def saved_turn(row):
     """Recover a completed turn only from the reserved peer, project, start and exact user input."""
     if not row["peer"]:
         return None
@@ -55,16 +55,31 @@ def saved_answer(row):
         turn = None
         matches = set()
         answers = {}
-        with open(path,encoding="utf-8") as file:
+        models = {}
+        latest_start = row["started"] + 90
+        if row.get("ended"):
+            latest_start = min(latest_start, row["ended"])
+        with open(path, "rb") as file:
             for line in file:
-                event = json.loads(line)
+                try:
+                    event = json.loads(line)
+                except (json.JSONDecodeError, UnicodeDecodeError):
+                    # A later turn may still be appending, even mid-character.
+                    if not line.endswith(b"\n"):
+                        break
+                    raise
                 item = event.get("payload",{})
                 kind = event.get("type")
                 if kind == "session_meta" and item.get("id") != row["peer"]:
                     return None
                 if kind == "event_msg" and item.get("type") == "task_started":
                     at = datetime.fromisoformat(event["timestamp"]).timestamp()
-                    turn = item.get("turn_id") if row["started"]-1 <= at <= row["started"]+90 else None
+                    if at > latest_start:
+                        break
+                    turn = item.get("turn_id") if row["started"]-1 <= at else None
+                elif turn and kind == "turn_context" and item.get("turn_id", turn) == turn:
+                    if isinstance(item.get("model"), str):
+                        models[turn] = item["model"]
                 elif turn and kind == "response_item" and item.get("role") == "user":
                     content = [c.get("text","") for c in item.get("content",[]) if c.get("type")=="input_text"]
                     if "\n".join(content).strip() == row["prompt"].strip():
@@ -73,8 +88,13 @@ def saved_answer(row):
                     if item.get("type") == "task_complete" and item.get("turn_id") == turn:
                         answers[turn] = item.get("last_agent_message")
                     turn = None
-        return answers.get(next(iter(matches))) if len(matches)==1 else None
-    except (OSError, ValueError, KeyError, sqlite3.Error):
+        if len(matches) == 1:
+            original = matches.pop()
+            answer = answers.get(original)
+            if isinstance(answer, str) and answer.strip():
+                return answer, models.get(original, "")
+        return None
+    except (OSError, ValueError, KeyError, TypeError, AttributeError, sqlite3.Error):
         return None
 
 
@@ -91,14 +111,14 @@ def result(ticket, sid, collect=False):
             with lock:
                 row = lookup(ticket,sid)
                 if row["state"] in ("pending","unconfirmed"):
-                    answer = saved_answer(row)
-                    if isinstance(answer,str) and answer.strip():
+                    recovered = saved_turn(row)
+                    if recovered:
+                        answer, model = recovered
                         with routes.transaction() as db:
                             db.execute("INSERT OR IGNORE INTO codex_jobs(id,options,warning) VALUES(?,'',?)",
                                        (ticket,"Recovered from the completed original Codex turn.",))
                             db.execute("UPDATE sends SET state='complete',answer=?,ended=coalesce(ended,?) "
                                        "WHERE id=? AND state IN ('unconfirmed','pending')",(answer,time.time(),ticket))
-                            model = routes.observed_model("Codex",row["peer"])
                             if model:
                                 db.execute("UPDATE send_models SET reported=? WHERE id=?",(model,ticket))
                     elif row["state"] == "pending":
@@ -138,12 +158,13 @@ async def submit(sid, args, request, env):
         pending = db.execute("SELECT id FROM sends WHERE source='Gemini' AND sid=? AND dest='Codex' AND state='pending'",(sid,)).fetchone()
     stored_opts = {k:v for k,v in opts.items() if k != "task"}
     existing = lookup(ticket,sid)
-    def replay(row):
+    def validate_request(row):
         if row["prompt"] != task or row["cwd"] != cwd or (row["options"] and json.loads(row["options"]) != stored_opts):
             raise ValueError("This request_id already belongs to a different Codex dispatch.")
-        return result(ticket,sid,collect=True)
-    if existing and existing["state"] != "rejected":
-        return replay(existing)
+    if existing:
+        validate_request(existing)
+        if existing["state"] != "rejected":
+            return result(ticket,sid,collect=True)
     if pending and pending["id"] != ticket and result(pending["id"],sid)["status"] == "running":
         raise ValueError(f"Codex is still processing the original delivery. Read codex_result with delivery_id={pending['id']}.")
     try:
@@ -151,7 +172,8 @@ async def submit(sid, args, request, env):
     except ValueError:
         existing = lookup(ticket,sid)
         if existing:
-            return replay(existing)
+            validate_request(existing)
+            return result(ticket,sid,collect=True)
         raise
     with lock:
         try:

@@ -9,14 +9,16 @@ import zstandard
 from opencode_subscription import dsh_home
 
 @lru_cache(maxsize=512)
-def document(path,mtime):
+def document(path,mtime,size):
     return json.loads(path.read_text(encoding="utf-8-sig"))
 
-def load(path):
-    return document(path,path.stat().st_mtime_ns)
+def load(path, info=None):
+    info = info or path.stat()
+    return document(path,info.st_mtime_ns,info.st_size)
 
 def written(blocks):
-    return "\n".join(b.get("text","") for b in blocks if b.get("type")=="text").strip()
+    return "\n".join(b["text"] for b in blocks or () if isinstance(b, dict)
+                     and b.get("type") == "text" and isinstance(b.get("text"), str)).strip()
 
 @lru_cache(maxsize=128)
 def turns(path,mtime,size):
@@ -24,11 +26,15 @@ def turns(path,mtime,size):
     current=None
     peer_calls = {}
     with path.open("rb") as f,zstandard.ZstdDecompressor().stream_reader(f,read_across_frames=True) as raw:
-        for line in io.TextIOWrapper(raw,encoding="utf8"):
+        for line in io.BufferedReader(raw):
             try:
                 row=json.loads(line)
             except ValueError:
                 continue  # A live journal can end in a partially flushed record.
+            if not isinstance(row, dict) or not isinstance(row.get("data"), dict):
+                continue
+            if not isinstance(row.get("time", 0), (float, int)):
+                continue
             typ=row.get("type");data=row.get("data",{});at=(row.get("time") or 0)/1000
             if typ=="user/message" and (data.get("source") or {}).get("kind")=="user":
                 if current and current["status"]=="执行中":
@@ -42,7 +48,9 @@ def turns(path,mtime,size):
             elif current and typ=="assistant/message":
                 m=data.get("message",{});source=m.get("source") or {}
                 current["reported_model"]=source.get("model") or current["reported_model"]
-                for b in m.get("content",[]):
+                for b in m.get("content") or ():
+                    if not isinstance(b, dict):
+                        continue
                     if b.get("type")=="tool-call":
                         current["events"].append(dict(time=at,text="DSH 调用 "+b.get("name","工具")))
                         target = {"agent_bridge_codex_agent":"Codex","agent_bridge_antigravity_agent":"Gemini"}.get(b.get("name"))
@@ -60,7 +68,11 @@ def turns(path,mtime,size):
                 if answer:current["result"]=answer
                 current["updated"]=at
             elif current and typ=="tool/result":
-                for block in data.get("message", {}).get("content", []):
+                if not peer_calls:
+                    continue
+                for block in (data.get("message") or {}).get("content") or ():
+                    if not isinstance(block, dict):
+                        continue
                     ref = peer_calls.get(block.get("toolCallId"))
                     if not ref or block.get("isError"):
                         continue
@@ -84,15 +96,18 @@ def locate(home,sid):
     key = (home,sid)
     saved, retry = _locations.get(key,(None,0))
     now = time.monotonic()
-    if saved is not None and saved.is_file():
-        return saved
+    if saved is not None:
+        try:
+            return saved, saved.stat()
+        except FileNotFoundError:
+            pass
     if saved is None and retry>now:
-        return None
+        return None, None
     found = next((home/"sessions").glob("*/"+sid+"/session.v3.jsonl.zstd"),None)
     if len(_locations)>=600 and key not in _locations:
         _locations.pop(next(iter(_locations)))
     _locations[key] = found, now+3
-    return found
+    return found, found.stat() if found else None
 
 def rows(cutoff,origins=None,received=None):
     home=dsh_home()
@@ -104,10 +119,13 @@ def rows(cutoff,origins=None,received=None):
     records=[]
     for path in (home/"codex-bridge/tasks").glob("*.json"):
         try:
-            t=load(path);sid=t["session_id"];task_id=t["task_id"]
-            log=locate(home,sid)
-            if task_id not in recent_receipts and path.stat().st_mtime<cutoff and (not log or log.stat().st_mtime<cutoff):continue
-            parts=turns(log,log.stat().st_mtime_ns,log.stat().st_size) if log else []
+            info = path.stat()
+            t = load(path, info)
+            sid, task_id = t["session_id"], t["task_id"]
+            log, log_info = locate(home,sid)
+            if task_id not in recent_receipts and info.st_mtime < cutoff and (not log_info or log_info.st_mtime < cutoff):
+                continue
+            parts = turns(log, log_info.st_mtime_ns, log_info.st_size) if log else []
             at=datetime.fromisoformat(t["created_at"]).timestamp()
             parts=parts or [dict(seq=0,prompt="",started=at,updated=at,end=0,events=[],result="",reported_model="",status="已派出" if t.get("status")=="accepted" else "状态待确认")]
             for i,part in enumerate(parts):
@@ -132,6 +150,6 @@ def rows(cutoff,origins=None,received=None):
                 records.append({**part,"updated":max(part["updated"],seen),"delivery_id":ticket,"dsh_initial":bool(rpc and rpc==t.get("prompt_request_id")),"dsh_task_id":task_id,"status":status,"events":events,"id":f"DSH/{sid}/{part['seq']}","direction":orig+" → DSH",
                     "prompt":prompt,"title":" ".join((prompt or t["title"]).split())[:90],"requested_model":"",
                     "target":"dsh_agent","cwd":t["workspace"],"index":0,"parallel":False,"timeout":0,"child_id":sid})
-        except (KeyError,OSError,ValueError,EOFError,zstandard.ZstdError):
+        except (KeyError,OSError,ValueError,TypeError,AttributeError,EOFError,zstandard.ZstdError):
             continue
     return records

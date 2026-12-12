@@ -204,7 +204,7 @@ class ReplyStore:
                     "target": "codex_turn",
                     "caller_session": row["thread"],
                     "turn_id": row["origin"],
-                    "title": row["summary"].splitlines()[0][:120],
+                    "title": (row["summary"] or row["title"] or "Codex").splitlines()[0][:120],
                     "status": "已完成",
                     "updated": row["ended"],
                     "started": row["started"],
@@ -248,8 +248,13 @@ class ReplyStore:
                     for turn, started, ended, raw in rows:
                         if turn in existing:
                             continue
-                        msg = json.loads(raw)
-                        answer = (msg.get("text") or "").strip()
+                        try:
+                            msg = json.loads(raw)
+                        except (ValueError, TypeError):
+                            continue
+                        if not isinstance(msg, dict) or not isinstance(msg.get("text"), str):
+                            continue
+                        answer = msg["text"].strip()
                         if not answer or msg.get("phase") not in ("final_answer", None):
                             continue
                         summary = answer if len(answer) <= 1400 else answer[:1399].rstrip() + "…"

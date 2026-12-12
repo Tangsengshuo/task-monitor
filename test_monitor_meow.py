@@ -64,6 +64,20 @@ class PhoneTests(unittest.TestCase):
         with closing(self.store.connect()) as db, db:
             db.execute("update notices set due=0")
 
+    def test_broken_turn_does_not_block_delivery_of_a_later_turn(self):
+        self.store.switch(self.a, True)
+        broken = self.turn(self.a, 1, "incomplete")
+        with closing(sqlite3.connect(self.history)) as db, db:
+            db.execute("UPDATE thread_items SET item_json='{' WHERE turn_id=?", (broken,))
+        self.turn(self.a, 2, "good")
+        self.store.tick()
+        self.assertEqual([s[2] for s in self.sent], ["good"])
+        with closing(sqlite3.connect(self.history)) as db, db:
+            db.execute("UPDATE thread_items SET item_json=? WHERE turn_id=?",
+                       (json.dumps({"text":"fixed", "phase":"final_answer"}), broken))
+        self.store.tick()
+        self.assertEqual([s[2] for s in self.sent], ["good", "fixed"])
+
     def test_same_named_threads_dedup_restart_and_next_completion(self):
         self.turn(self.a, 1, "before enable")
         for thread in (self.a, self.b):
