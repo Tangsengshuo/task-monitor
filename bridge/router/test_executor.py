@@ -8,6 +8,7 @@ import unittest
 import uuid
 from unittest.mock import patch
 
+import codex_runtime
 import executor
 
 
@@ -16,6 +17,33 @@ class ExecutorTests(unittest.IsolatedAsyncioTestCase):
         self.peer = str(uuid.uuid4())
         self.project = self.enterContext(tempfile.TemporaryDirectory())
         self.options = {"task":"first line\n第二行", "working_dir":self.project, "timeout_seconds":5}
+
+    def test_only_the_previous_bundled_cli_follows_an_installed_upgrade(self):
+        root = Path(self.project)
+        old = codex_runtime.package_dir(root, "0.171.0-win32-x64") / codex_runtime.EXE_PATH
+        current = codex_runtime.package_dir(root) / codex_runtime.EXE_PATH
+        custom = root / "custom" / "codex.exe"
+        for path in (old, custom):
+            path.parent.mkdir(parents=True)
+            path.touch()
+        with patch.object(sys, "prefix", str(root)), patch.dict(os.environ, CODEX_BIN=str(old)):
+            self.assertEqual(executor.executable("Codex"), str(old))
+            current.parent.mkdir(parents=True)
+            current.touch()
+            self.assertEqual(executor.executable("Codex"), str(current))
+            os.environ["CODEX_BIN"] = str(custom)
+            self.assertEqual(executor.executable("Codex"), str(custom))
+
+    def test_codex_astra_ultra_new_and_resumed_calls(self):
+        options = dict(self.options, model="gpt-6.3-astra", reasoning_effort="ultra")
+        for peer in (None, self.peer):
+            args, _ = executor.invocation("Codex", options, peer, {}, preflight=True)
+            self.assertEqual(args[args.index("--model") + 1], options["model"])
+            self.assertIn('model_reasoning_effort="ultra"', args)
+            self.assertEqual("resume" in args, bool(peer))
+        for provider in ("Gemini", "Claude"):
+            with self.assertRaisesRegex(executor.BeforeSend, "reasoning effort"):
+                executor.invocation(provider, options, None, {}, preflight=True)
 
     def test_cli_arguments_keep_the_task_on_stdin(self):
         with patch.object(executor, "executable", side_effect=lambda name: name):

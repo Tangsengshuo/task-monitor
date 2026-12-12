@@ -15,6 +15,14 @@ import routes
 
 
 class ReceiptTests(unittest.IsolatedAsyncioTestCase):
+    async def test_codex_ultra_is_available_in_single_and_batch_schemas(self):
+        tools = {t.name: t.inputSchema["properties"] for t in await router.list_tools()}
+        batch = tools["parallel_agents"]["jobs"]["items"]["properties"]
+        for props in (tools["codex_agent"], batch):
+            self.assertIn("ultra", props["reasoning_effort"]["enum"])
+        for name in ("antigravity_agent", "claude_agent"):
+            self.assertNotIn("ultra", tools[name]["reasoning_effort"]["enum"])
+
     async def test_act_reports_progress_until_the_original_call_finishes(self):
         notified = asyncio.Event()
         async def dispatch(*args):

@@ -5,12 +5,14 @@ import os
 from pathlib import Path
 import shutil
 import subprocess
+import sys
 import tempfile
 import time
 import uuid
 
 import psutil
 
+import codex_runtime
 import live_jobs
 
 
@@ -35,6 +37,8 @@ def executable(provider):
     if not location and provider == "Claude":
         location = Path.home() / ".local/bin/claude.exe"
     path = Path(location or "")
+    if provider == "Codex" and configured:
+        path = codex_runtime.resolve_cli(Path(sys.prefix), path)
     if not path.is_absolute() or not path.is_file() or path.suffix.lower() != ".exe":
         raise BeforeSend(f"Configure {name.upper()}_BIN with the absolute path to the official executable.")
     return str(path)
@@ -60,7 +64,7 @@ def invocation(provider, options, peer, env, *, preflight=False):
         effort = effort or setting.get("effort")
     efforts = {"low", "medium", "high", "xhigh", "max"}
     if provider == "Codex":
-        efforts.add("minimal")
+        efforts.update(("minimal", "ultra"))
     if effort and effort not in efforts:
         raise BeforeSend("Unknown reasoning effort.")
     mode = options.get("mode", "reason")

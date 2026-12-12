@@ -10,8 +10,9 @@ import tempfile
 import time
 from urllib.request import urlopen
 
-CODEX_VERSION = '0.171.0-win32-x64'
-CODEX_HASH = base64.b64decode('HKWBK25tLQxdEg6svw0CrBf+v0bQhRyF8EBVdNqeRxErqpfFa/dfSar6r3sJt6tyPqozOtgz2BH8B2G3n/+gnQ==').hex()
+from bridge.router.codex_runtime import ARCHIVE_SHA512, CODEX_VERSION, EXE_PATH, package_dir
+
+CODEX_HASH = base64.b64decode(ARCHIVE_SHA512).hex()
 
 
 def digest(path, algorithm='sha256'):
@@ -53,9 +54,8 @@ def archive_target(base, member):
 def codex_binary(root, supplied):
     if supplied:
         return require_exe(supplied, 'codex.exe')
-    directory = root / 'tools' / ('codex-' + CODEX_VERSION)
-    rel = Path('package/vendor/x86_64-pc-windows-msvc/bin/codex.exe')
-    exe = directory / rel
+    directory = package_dir(root)
+    exe = directory / EXE_PATH
     if exe.is_file():
         return exe
     archive = cached_download('https://registry.npmjs.org/@openai/codex/-/codex-' + CODEX_VERSION + '.tgz',
@@ -74,7 +74,7 @@ def codex_binary(root, supplied):
                         shutil.copyfileobj(src, dst)
                 else:
                     raise ValueError('Unexpected entry in Codex package')
-        require_exe(stage / rel, 'codex.exe')
+        require_exe(stage / EXE_PATH, 'codex.exe')
         stage.rename(directory)
     return exe
 

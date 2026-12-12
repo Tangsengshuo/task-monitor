@@ -98,9 +98,12 @@ async def list_tools():
                         "timeout_seconds": {"type":"number","description":"CLI timeout in seconds; nonpositive values use the default, values above 1800 are capped."}}
     job_options = {k:v for k,v in dispatch_options.items() if k not in caller or k == "working_dir"}
     job_options.update(agent={"enum":list(agent_jobs.PROVIDERS)}, sandbox={"type":"boolean"})
+    codex_effort = {"enum": [*dispatch_options["reasoning_effort"]["enum"], "ultra"],
+                    "description": "ultra is available for supported Codex models only."}
+    batch_options = {**job_options, "reasoning_effort": codex_effort}
     items = [
         spec("parallel_agents", "Run independent CLI jobs concurrently in input order. Each result identifies its job. Desktop routes use single dispatch.",
-             {"jobs":{"type":"array","minItems":1,"maxItems":agent_jobs.MAX_PARALLEL_JOBS,"items":{"type":"object","properties":job_options,
+             {"jobs":{"type":"array","minItems":1,"maxItems":agent_jobs.MAX_PARALLEL_JOBS,"items":{"type":"object","properties":batch_options,
                 "required":["agent","task"],"additionalProperties":False}},
               "max_concurrency":{"type":"number","description":"Concurrent jobs in this batch. Values below 1 use the batch size. Fractional limits are rounded down."}, "codex_thread_id":STRING, "source_session_id":STRING}, ["jobs"]),
         spec("claude_agent", "Run the installed Claude Code CLI in a project.", {k:v for k,v in job_options.items()
@@ -108,7 +111,7 @@ async def list_tools():
         spec("list_agents", "Discover installed CLIs, check local authentication, or explicitly probe serve with one model request per installed CLI.",
              {"probe":{"enum":["installed","auth","serve"]},"timeout_seconds":{"type":"number","description":"Nonpositive values use the probe default. Maximum effective timeout is 1800 seconds."}}),
         spec("codex_agent", "Dispatch one task to the official Codex CLI in the calling project.",
-             dict(dispatch_options), ["task"]),
+             {**dispatch_options, "reasoning_effort": codex_effort}, ["task"]),
         spec("antigravity_agent", "Dispatch one task to the official Antigravity CLI using the configured provider profile.",
              dict(dispatch_options), ["task"]),
         spec("antigravity_binding", "Inspect or manage the peer associated with a Codex chat.",
