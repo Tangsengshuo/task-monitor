@@ -93,6 +93,8 @@ MAX_TEXT_CHARS = 200_000      # 单个文本区最多渲染字符数，避免超
 
 # 状态 -> 显示样式（仅用于配色；不改变、不推断状态语义）
 STATUS_STYLES = (
+    ('验收通过', 'good'), ('需接管', 'bad'), ('需返工', 'bad'),
+    ('待验收', 'waiting'), ('已接管', 'muted'),
     ('失败', 'bad'),
     ('超时', 'timeout'),
     ('错误', 'bad'),
@@ -148,7 +150,7 @@ class TaskRecord:
         'id', 'direction', 'title', 'prompt', 'requested_model',
         'reported_model', 'status', 'activity', 'result', 'receipt_error',
         'started', 'updated', 'events', 'source_id', 'receipt_time', 'cwd', 'host_messages', 'parent_id', 'codex_chat', 'dispatched_at',
-        'caller_session', 'receipt_peer', 'delivery_id', 'turn_id', 'direct_agy',
+        'caller_session', 'receipt_peer', 'delivery_id', 'turn_id', 'direct_agy', 'dispatch',
     )
 
     def __init__(self, **kw):
@@ -162,6 +164,7 @@ class TaskRecord:
             self.requested_model, self.reported_model, self.status,
             self.activity, self.result, self.receipt_error, self.started, self.updated,
             tuple(self.events or ()), self.source_id, self.cwd, self.host_messages, self.parent_id,
+            tuple(sorted((self.dispatch or {}).items())),
         )
 
     def __repr__(self):  # pragma: no cover - 仅调试用
@@ -302,6 +305,7 @@ def _normalize_task(raw, index: int):
         prompt=_as_str(raw.get('prompt')),
         requested_model=_as_str(raw.get('requested_model')),
         reported_model=_as_str(raw.get('reported_model')),
+        dispatch=raw.get('dispatch') if isinstance(raw.get('dispatch'),dict) else None,
         status=_as_str(raw.get('status')),
         activity=_as_str(raw.get('activity')),
         result=_as_str(raw.get('result')),
@@ -1274,6 +1278,8 @@ class MonitorWindow:
         self._list_count.grid(row=0, column=0, sticky='w', padx=(self._px(10), self._px(6)),
                               pady=(self._px(5), self._px(4)))
         self._header_actions = tk.Frame(list_header, background=UI_CARD)
+        self._dispatch_btn = ttk.Button(self._header_actions, text='DSH 分析', command=self._dispatch_summary,
+                                        style='Copy.TButton', takefocus=True)
         self._unread_jump = ttk.Button(self._header_actions, command=self._jump_unread,
                                        style='Unread.TButton', takefocus=True)
         self._hidden_switch = ttk.Button(self._header_actions, command=self._toggle_hidden,
@@ -2084,18 +2090,22 @@ class MonitorWindow:
                 avail = 0
         unread_vis = self._unread_visible
         hidden_vis = self._hidden_visible
-        has_actions = unread_vis or hidden_vis
+        dispatch_vis = any(t.dispatch for t in self._tasks)
+        has_actions = unread_vis or hidden_vis or dispatch_vis
         text = self._list_count.cget('text') or ''
         count_w = (self._list_count_font.measure(text) + px(6)) if text else 0
         gap_btns = px(4) if (unread_vis and hidden_vis) else 0
         actions_w = ((self._unread_jump.winfo_reqwidth() if unread_vis else 0)
                      + gap_btns
                      + (self._hidden_switch.winfo_reqwidth() if hidden_vis else 0))
+        dispatch_w = self._dispatch_btn.winfo_reqwidth() + px(4) if dispatch_vis else 0
+        separate = dispatch_vis and avail > 1 and actions_w + dispatch_w + px(12) > avail
+        actions_w += dispatch_w
         single_need = px(10) + count_w + px(6) + actions_w + px(6)
         stacked = bool(has_actions and avail > 1 and single_need > avail)
         full_budget = max(1, avail - px(20)) if avail > 1 else 0
         wrap_w = full_budget if (avail > 1 and (stacked or not has_actions) and count_w > full_budget) else 0
-        state = (stacked, unread_vis, hidden_vis, wrap_w)
+        state = (stacked, unread_vis, hidden_vis, wrap_w, dispatch_vis, separate)
         if state == self._list_header_layout:
             return
         self._list_header_layout = state
@@ -2110,6 +2120,11 @@ class MonitorWindow:
         else:
             self._hidden_switch.grid_remove()
 
+        if dispatch_vis:
+            self._dispatch_btn.grid(row=int(separate), column=0 if separate else 2,
+                                    columnspan=3 if separate else 1, sticky='w', padx=(px(4), 0))
+        else:
+            self._dispatch_btn.grid_remove()
         self._list_count.configure(wraplength=wrap_w)
         if not has_actions:
             self._header_actions.grid_remove()
@@ -2438,13 +2453,21 @@ class MonitorWindow:
             except tk.TclError:
                 pass
         line = int(self._chain_text.index(f'@{event.x},{event.y}').split('.')[0])
-        key = self._chain_targets.get(line)
+        self._open_task(self._chain_targets.get(line), history=False)
+
+    def _dispatch_summary(self):
+        from monitor_dispatch import show_dispatch
+        return show_dispatch(self.root,self._tasks,self._selected_id,self._open_task)
+
+    def _open_task(self, key, history=True):
         if not key or key == self._selected_id or key not in self._by_id:
             return
         task = self._by_id[key]
         if key not in self._tree.records:
             self._show_hidden = bool(self._placement.card_prefs.get(task.source_id or key, {}).get('hidden'))
             self._open_projects.add(_project_key(task.cwd))
+            if history:
+                self._all_history = True
             self._query.set('')
             self._filter_changed()
         self._tree.reveal(key)
@@ -2499,6 +2522,11 @@ class MonitorWindow:
         if task.activity and task.activity != task.status:
             tail += '  ·  ' + task.activity
         pair(('开始', started, 'val'), ('更新', tail, 'val'))
+        if task.dispatch:
+            from monitor_dispatch import fields
+            data = fields(task.dispatch)
+            for i in (0,2):
+                pair((*data[i], 'val'), (*data[i+1], 'val'))
         self._size_summary()
         summary.see('1.0')
 
@@ -2707,6 +2735,8 @@ class MonitorWindow:
         menu.add_command(label='置顶任务', command=lambda: self._set_card_pref('pinned'))
         menu.add_command(label='修改显示名…', command=lambda: self._set_card_pref('name'))
         menu.add_command(label='收起任务', command=lambda: self._set_card_pref('hidden'))
+        menu.add_separator()
+        menu.add_command(label='DSH 派单分析…', command=self._dispatch_summary)
         menu.add_separator()
         menu.add_command(label='复制标题', command=self._copy_selected_title)
         menu.add_command(label='复制整条任务详情',

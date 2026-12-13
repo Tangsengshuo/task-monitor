@@ -201,6 +201,31 @@ class ReceiptTests(unittest.IsolatedAsyncioTestCase):
         self.assertIsNone(status["pending"])
         self.assertEqual(status["peer"],self.peer)
 
+    async def test_dispatch_v2_bound_changes_and_review(self):
+        routes.manage("Codex",self.owner,"DSH","bind",self.folder,self.peer,"task-a")
+        opts={"codex_thread_id":self.owner}
+        client=AsyncMock(return_value={"task_id":"task-a","session_id":self.peer,"cursor":9,"status":"running"})
+        with patch.object(router,"dsh",client):
+            r=await router.call_tool("dsh_result",{**opts,"view":"changes","after_seq":6,"wait_ms":80})
+            self.assertFalse(r.isError,r)
+            client.assert_awaited_once_with("dsh_read",{"task_id":"task-a","view":"changes","after_seq":6,"wait_ms":80})
+            client.reset_mock()
+            req={"task_id":"wrong","through_seq":9,"decision":"accepted","evidence":"passed","revision":"a"*64}
+            self.assertTrue((await router.call_tool("dsh_review",{**opts,**req})).isError)
+            client.assert_not_awaited()
+            req["task_id"]="task-a"
+            reply=await router.call_tool("dsh_review",{**opts,**req})
+            self.assertFalse(reply.isError,reply)
+            client.assert_awaited_once_with("dsh_review",req)
+
+    async def test_dispatch_v2_followup_preserves_selected_profile(self):
+        routes.manage("Codex",self.owner,"DSH","bind",self.folder,self.peer,"task-a")
+        dsh=AsyncMock(side_effect=[{"ready":True,"views":["brief"]},{"task_id":"task-a","status":"accepted"}])
+        with patch.object(router,"dsh",dsh):
+            await router.agency("dsh_agent",{"task":"next","tool_profile":"coding","extra_tools":"read_page"},{},self.owner)
+        self.assertEqual(dsh.await_args.args[1]["tool_profile"],"coding")
+        self.assertEqual(dsh.await_args.args[1]["extra_tools"],"read_page")
+
     async def test_followup_receipt_can_omit_previously_known_session(self):
         routes.manage("Codex",self.owner,"DSH","bind",self.folder,self.peer,"task-a")
         dsh=AsyncMock(side_effect=[{"ready":True},{"task_id":"task-a","status":"accepted"}])

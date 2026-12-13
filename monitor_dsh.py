@@ -7,6 +7,7 @@ from datetime import datetime
 from functools import lru_cache
 import zstandard
 from opencode_subscription import dsh_home
+from monitor_dispatch import decorate, progress, usage_for
 
 @lru_cache(maxsize=512)
 def document(path,mtime,size):
@@ -25,6 +26,7 @@ def turns(path,mtime,size):
     result=[]
     current=None
     peer_calls = {}
+    header = {}
     with path.open("rb") as f,zstandard.ZstdDecompressor().stream_reader(f,read_across_frames=True) as raw:
         for line in io.BufferedReader(raw):
             try:
@@ -44,14 +46,23 @@ def turns(path,mtime,size):
                 peer_calls = {}
                 current=dict(rpc_id=data["source"].get("rpcId"), peer_calls=[], seq=row["seq"],prompt=written(data.get("content",[])),started=at,updated=at,end=0,
                     events=[dict(time=at,text="DSH 收到任务")],result="",reported_model="",status="执行中")
+                current["metrics"]={**header,"calls":0}
                 result.append(current)
+            elif typ=="request/header":
+                hdr=data.get("header") or {}
+                header={"tool_count":len(hdr.get("tools") or [])}
+                effort=(hdr.get("config") or {}).get("reasoningEffort")
+                if effort:header["effort"]=effort
+                if current:current["metrics"].update(header)
             elif current and typ=="assistant/message":
+                usage_for(current["metrics"],data)
                 m=data.get("message",{});source=m.get("source") or {}
-                current["reported_model"]=source.get("model") or current["reported_model"]
+                current["reported_model"]=current["metrics"].get("model") or source.get("model") or current["reported_model"]
                 for b in m.get("content") or ():
                     if not isinstance(b, dict):
                         continue
                     if b.get("type")=="tool-call":
+                        current["metrics"]["calls"]+=1
                         current["events"].append(dict(time=at,text="DSH 调用 "+b.get("name","工具")))
                         target = {"agent_bridge_codex_agent":"Codex","agent_bridge_antigravity_agent":"Gemini"}.get(b.get("name"))
                         args = b.get("arguments")
@@ -130,7 +141,9 @@ def rows(cutoff,origins=None,received=None):
             parts=parts or [dict(seq=0,prompt="",started=at,updated=at,end=0,events=[],result="",reported_model="",status="已派出" if t.get("status")=="accepted" else "状态待确认")]
             for i,part in enumerate(parts):
                 seen=received.get((task_id,part.get("end_seq")),0)
-                if max(part["updated"],seen)<cutoff:continue
+                metrics=decorate(part,t)
+                reviewed=metrics.get("review_time",0)
+                if max(part["updated"],seen,reviewed)<cutoff:continue
                 orig=origins.get(task_id) or t.get("source_client") or "Codex"
                 prompt=part["prompt"]
                 if i==0:
@@ -145,11 +158,18 @@ def rows(cutoff,origins=None,received=None):
                 if status=="执行端已回复" and seen>=part["end"]:
                     status="已返回发起端"
                     events.append(dict(time=seen,text=orig+" 已读取 DSH 回执"))
+                if reviewed:
+                    events.append(dict(time=reviewed,text=orig+" · "+metrics["review"]))
+                if metrics.get("review") in ("需接管","验收通过","已接管","需返工"):
+                    status=metrics["review"]
+                elif metrics.get("review")=="待验收":
+                    status="待验收"
                 rpc = part.get("rpc_id")
                 ticket = task_id.removeprefix("bridge-") if rpc and rpc == t.get("prompt_request_id") else rpc
                 records.append({**part,"updated":max(part["updated"],seen),"delivery_id":ticket,"dsh_initial":bool(rpc and rpc==t.get("prompt_request_id")),"dsh_task_id":task_id,"status":status,"events":events,"id":f"DSH/{sid}/{part['seq']}","direction":orig+" → DSH",
                     "prompt":prompt,"title":" ".join((prompt or t["title"]).split())[:90],"requested_model":"",
-                    "target":"dsh_agent","cwd":t["workspace"],"index":0,"parallel":False,"timeout":0,"child_id":sid})
+                    "target":"dsh_agent","cwd":t["workspace"],"index":0,"parallel":False,"timeout":0,"child_id":sid,
+                    "dispatch":metrics,"activity":progress(metrics)})
         except (KeyError,OSError,ValueError,TypeError,AttributeError,EOFError,zstandard.ZstdError):
             continue
     return records

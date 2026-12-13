@@ -147,8 +147,19 @@ async def list_tools():
             "offset":{"type":"integer","minimum":0},"revision":STRING,"history_offset":{"type":"integer","minimum":0},
             "acknowledge_pending":{"type":"string","description":"For explicit unlink after manual reconciliation only: exact abandoned delivery UUID."}},["action"]),
       spec("antigravity_browser_claim","Claim exactly once for this Codex chat using the original request_id, or delivery_id from browser_ready if no request_id was supplied. Only claim with the signed-in official browser ready.",{"request_id":STRING,"delivery_id":STRING,"codex_thread_id":STRING}),
-      spec("dsh_agent","Send one scoped task to the DSH desktop chat bound to this source chat. Returns a receipt; use dsh_result for the answer. Followups reuse the same chat. Provide the scope, plan and acceptance for substantive delegations.",{**caller,"task":STRING,"request_id":STRING,"title":STRING,"codex_plan":STRING,"authorized_scope":STRING,"acceptance":STRING},["task"]),
-      spec("dsh_result","Read the latest DSH response, status and events for this chat's bound task.",caller),
+      spec("dsh_agent","Send one bounded deliverable. Followups reuse the same task and original scope. Prefer evidence_files (newline-separated project paths) and a focused tool_profile. Use only one dispatch entry per task.",
+           {**caller,"task":STRING,"title":STRING,"codex_plan":STRING,"authorized_scope":STRING,"acceptance":STRING,
+            "tool_profile":{"type":"string","enum":["auto","coding","inspect","research","office","general","full"]},
+            "extra_tools":STRING,"evidence_files":STRING},["task"]),
+      spec("dsh_result","Read the bound task. Prefer brief for progress, changes with after_seq, receipt for delivery. Use full to read detailed evidence.",
+           {**caller,"view":{"type":"string","enum":["brief","changes","receipt","full"]},
+            "after_seq":{"type":"integer","minimum":-1},"wait_ms":{"type":"integer","minimum":0,"maximum":12000},
+            "through_seq":{"type":"integer","minimum":-1},"before_seq":{"type":"integer","minimum":0}}),
+      spec("dsh_review","Record independent verification of this bound DSH turn using its latest cursor. Do not approve a self-report.",
+           {**caller,"task_id":STRING,"through_seq":{"type":"integer","minimum":0},
+            "decision":{"type":"string","enum":["accepted","rework","takeover"]},"evidence":STRING,
+            "revision":{"type":"string","description":"Use revision from receipt when accepting."}},
+           ["task_id","through_seq","decision","evidence"]),
       spec("peer_binding","Inspect, bind, explicitly replace or remove a peer binding for the current chat. Use antigravity_binding for Codex to Gemini.",{**caller,"target":{"enum":["Codex","Gemini","DSH"],"type":"string"},"action":{"type":"string","enum":["status","bind","rebind","unbind"]},"conversation_id":STRING,"task_id":STRING},["target"])]
 
 def source_id(args,meta):
@@ -251,6 +262,12 @@ async def agency(name,args,meta,sid,expected_desktop=None,handoff_epoch=None):
               "difficulty":"medium","codex_plan":args.get("codex_plan") or "Complete the caller's requested task in the shared project.",
               "authorized_scope":args.get("authorized_scope") or task,"acceptance":args.get("acceptance") or "Return the requested result and relevant checks.",
               "prompt":task}
+            options={k:args[k] for k in ("tool_profile","extra_tools","evidence_files") if k in args}
+            if options and "brief" not in status.get("views",[]):
+                raise ValueError("DSH dispatch v2 is not active. Reload the updated desktop before using tool profiles.")
+            if peer and "evidence_files" in options:
+                raise ValueError("Initial evidence belongs to the original task. Follow up only within that scope.")
+            payload.update(options)
             known_rejection=False
             try:r=await dsh(command,payload)
             except ValueError as exc:
@@ -385,7 +402,7 @@ async def call_tool(name,arguments):
             with routes.transaction():
                 pass  # Initialize the receipt schema for databases from earlier installations.
             return output(codex_delivery.result(routes.identity(args["delivery_id"]),sid,collect=True))
-        if name in {"peer_binding","dsh_result","dsh_agent"} and not sid:raise ValueError("Current source chat UUID required; use source_session_id (Codex: codex_thread_id).")
+        if name in {"peer_binding","dsh_result","dsh_agent","dsh_review"} and not sid:raise ValueError("Current source chat UUID required; use source_session_id (Codex: codex_thread_id).")
         if name=="antigravity_binding" and not (SOURCE=="Codex" and sid):
             raise ValueError("Binding management requires the calling Codex chat UUID.")
         if name=="antigravity_binding" and (args.get("transport")=="desktop" or "desktop_title" in args) and not (SOURCE=="Codex" and sid):
@@ -467,13 +484,27 @@ async def call_tool(name,arguments):
                 elif dest=="Codex":routes.ensure_codex_idle(peer,cwd)
                 elif not gemini_exists(peer):raise ValueError("Gemini target is missing or is a desktop-only conversation.")
             return output(routes.manage(SOURCE,sid,dest,action,cwd,peer,task_id))
-        if name=="dsh_result":
+        if name in ("dsh_result","dsh_review"):
             e=routes.manage(SOURCE,sid,"DSH","status","")
             t=e.get("task_id") or (e.get("pending") or {}).get("task_id")
             if not t:raise ValueError("No DSH chat bound.")
-            r=await dsh("dsh_read",{"task_id":t,"max_messages":12})
+            if name=="dsh_review":
+                if not e.get("peer") or t!=args["task_id"] or e.get("pending"):
+                    raise ValueError("Only the confirmed bound task can be reviewed.")
+                return output(await dsh("dsh_review",{k:args[k] for k in ("task_id","through_seq","decision","evidence","revision") if k in args}))
+            options={k:args[k] for k in ("view","after_seq","wait_ms","through_seq","before_seq") if k in args}
+            if not options:
+                options={"max_messages":12}
+            r=await dsh("dsh_read",{"task_id":t,**options})
             if r.get("task_id") != t or (e.get("peer") and r.get("session_id") and e["peer"]!=r["session_id"]):
                 raise ValueError("DSH read receipt does not match this binding.")
+            if args.get("view") in ("changes","brief","receipt"):
+                end=(r.get("observed") or {}).get("end_seq")
+                if r.get("answer") and r.get("status")=="awaiting_review" and isinstance(end,int):
+                    routes.received(t,end)
+                return output(r)
+            if "through_seq" in options or "before_seq" in options:
+                return output(r)
             starts=[v["seq"] for v in r.get("events",[]) if v.get("type")=="turn/start"]
             boundary=max(starts,default=-1)
             answers=[v["text"] for v in r.get("events",[]) if v.get("type")=="assistant/message" and v["seq"]>boundary and v.get("text")]

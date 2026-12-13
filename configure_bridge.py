@@ -9,6 +9,7 @@ import tempfile
 import tomllib
 
 from dsh_setup import plan_dsh
+from dispatch_setup import plan_dispatch
 
 from mcp import ClientSession, StdioServerParameters
 from mcp.client.stdio import stdio_client
@@ -135,6 +136,19 @@ def main():
     targets = [(opts.codex_config.resolve(), "Codex"), (opts.agy_config.resolve(), "Gemini")]
     if targets[0][0] == targets[1][0]:
         raise ValueError("Use separate client configuration files.")
+    if not opts.dsh_root and not opts.dsh_manifest and opts.codex_config.is_file():
+        existing=tomllib.loads(opts.codex_config.read_text(encoding="utf-8-sig"))
+        server=existing.get("mcp_servers",{}).get(NAME,{})
+        prior=server.get("env",{})
+        # A normal reinstall of an already paired, enabled installation carries its adapter.
+        paired=prior.get("DSH_HOME")
+        manifest=prior.get("BRIDGE_DSH_MCP")
+        if (server.get("enabled",True) and not server.get("disabled",False) and
+                existing.get("plugins",{}).get("dsh-collaborator@personal",{}).get("enabled") is True and
+                paired and manifest and Path(paired).is_absolute() and Path(paired).parts[-2:]==(".local","home")
+                and Path(manifest).is_file() and Path(paired).is_dir()):
+            opts.dsh_root=Path(paired).resolve().parents[1]
+            opts.dsh_manifest=Path(manifest)
     if opts.dsh_root:
         home = opts.codex_config.resolve().parent
         cfg = tomllib.loads(opts.codex_config.read_text(encoding="utf-8-sig"))
@@ -155,7 +169,8 @@ def main():
                 "AGENT_BRIDGE_BINDINGS_DIR", "TASK_MONITOR_AGY_PROVIDER", "TASK_MONITOR_MODELS"}
         env = {key: val for key, val in settings["env"].items() if key in keys}
         settings = {"command": settings["command"], "args": settings["args"], "env": {**env, "BRIDGE_CLIENT":"DSH"}}
-        files.extend(plan_dsh(opts.dsh_root.resolve(), ROUTER.parent, settings))
+        native = plan_dsh(opts.dsh_root.resolve(), ROUTER.parent, settings)
+        files.extend(plan_dispatch(opts.dsh_root, native, manifest=opts.dsh_manifest, codex_home=home))
     written = []
     try:
         for path, old, new in files:
