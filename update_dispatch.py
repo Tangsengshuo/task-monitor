@@ -112,7 +112,8 @@ def resolve_installation(home,requested=None):
 def targets(root,manifest,home):
     paths={root/item for item in ("scripts/codex-bridge-core.mjs","scripts/codex-bridge-plugin.mjs",
            "scripts/dispatch-v2.mjs","scripts/codex-plugin-probe.mjs","tests/codex-bridge-live.mjs",
-           "config/codex-plugin/skill.md","config/codex-plugin/global-rule.md","config/capabilities.json")}
+           "config/codex-plugin/skill.md","config/codex-plugin/global-rule.md","config/capabilities.json",
+           "scripts/runtime.mjs","scripts/validate-portable.mjs")}
     paths.update({home/"AGENTS.md",home/"AGENTS.override.md"})
     skill=Path("skills/dsh-collaborator/SKILL.md")
     paths.add(manifest.parent/skill)

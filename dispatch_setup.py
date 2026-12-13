@@ -140,7 +140,14 @@ def plan_dispatch(root, initial=(), *, manifest=None, codex_home=None):
     edit(root/"config/codex-plugin/global-rule.md",rule_text,True)
     def bridge_version(s):
         return re.sub(r'("codexBridge"\s*:\s*\{[^{}]*?"version"\s*:\s*")1\.3\.0(")',r'\g<1>'+VERSION+r'\2',s,count=1)
-    edit(root/"config/capabilities.json",bridge_version,True)
+    def support_protocol(s):
+        prior="['1.0.0','1.1.0','1.2.0','1.3.0']"
+        supported=prior[:-1]+",'2.0.0']"
+        return s if supported in s else splice(s,prior,supported)
+    if (root/"config/capabilities.json").is_file():
+        for rel in ("scripts/runtime.mjs","scripts/validate-portable.mjs"):
+            edit(root/rel,support_protocol)
+        edit(root/"config/capabilities.json",bridge_version)
     for rel in ("config/codex-plugin/skill.md",):
         edit(root/rel,add_guidance,True)
     if manifest and codex_home:
