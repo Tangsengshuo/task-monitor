@@ -8,6 +8,7 @@ from unittest.mock import patch
 
 import zstandard
 from dispatch_setup import add_guidance, patch_core, patch_plugin
+from monitor_archive import History
 from monitor_dispatch import decorate, usage_for, tokens, fields
 from monitor_dsh import rows
 from update_dispatch import backup, commit, restore, resolve_installation
@@ -59,6 +60,11 @@ class DispatchTests(unittest.TestCase):
             self.assertEqual([r["status"] for r in result],["需返工","待验收"])
             self.assertIn("2/3",result[1]["activity"])
             self.assertIn("14",fields(result[1]["dispatch"])[1][1])
+            archive=home/"history.sqlite3"
+            History(archive).merge(result)
+            saved=History(archive).merge([])
+            self.assertEqual({r["id"]:r["dispatch"] for r in saved},
+                             {r["id"]:r["dispatch"] for r in result})
 
     def test_backup_restore_and_conflicts(self):
         with tempfile.TemporaryDirectory() as td:
@@ -100,21 +106,23 @@ class DispatchTests(unittest.TestCase):
         self.assertTrue(updated.startswith("keep user settings"))
         self.assertEqual(add_guidance(updated),updated)
 
-    def test_ui_summary_and_dashboard(self):
+    def test_dsh_history_keeps_header_clear_and_dashboard_available_by_menu(self):
         import tkinter as tk
         import tkinter.ttk as ttk
         ui=runpy.run_path(str(Path(__file__).with_name("monitor_window.pyw")))
         root=tk.Tk();root.geometry("1000x760+22000+22000")
-        win=ui["MonitorWindow"](root,ui["EmptyMockMonitor"],{"no_tray":True})
+        win=ui["MonitorWindow"](root,ui["EmptyMockMonitor"],{"no_tray":True,"mock":True})
         root.after_cancel(win._poll_after)
         try:
             item=dict(id="DSH/sample/1",direction="Codex → DSH",title="Isolated test",status="待验收",started=time.time()-5,
                       updated=time.time(),target="dsh_agent",events=[],activity="已交付",reported_model="test",
                       dispatch=dict(version="2.0.0",tokens=1200,cached=314,measured=1,steps=1,review="待验收",visible=14))
             win._apply_tasks(ui["normalize_snapshot"]([item]));root.update()
-            self.assertTrue(win._dispatch_btn.winfo_ismapped())
+            self.assertFalse(win._header_actions.winfo_ismapped())
+            self.assertEqual(int(win._list_count.grid_info()["columnspan"]),2)
             self.assertIn("1,200",win._summary.get("1.0","end"))
-            dialog=win._dispatch_summary();dialog.geometry("760x430+22000+22000");root.update()
+            dialog=root.nametowidget(str(win._get_tree_menu().invoke("DSH 派单分析…")))
+            dialog.geometry("760x430+22000+22000");root.update()
             def walk(w):
                 yield w
                 for c in w.winfo_children():yield from walk(c)

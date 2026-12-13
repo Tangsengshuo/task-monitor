@@ -1278,8 +1278,6 @@ class MonitorWindow:
         self._list_count.grid(row=0, column=0, sticky='w', padx=(self._px(10), self._px(6)),
                               pady=(self._px(5), self._px(4)))
         self._header_actions = tk.Frame(list_header, background=UI_CARD)
-        self._dispatch_btn = ttk.Button(self._header_actions, text='DSH 分析', command=self._dispatch_summary,
-                                        style='Copy.TButton', takefocus=True)
         self._unread_jump = ttk.Button(self._header_actions, command=self._jump_unread,
                                        style='Unread.TButton', takefocus=True)
         self._hidden_switch = ttk.Button(self._header_actions, command=self._toggle_hidden,
@@ -2090,22 +2088,18 @@ class MonitorWindow:
                 avail = 0
         unread_vis = self._unread_visible
         hidden_vis = self._hidden_visible
-        dispatch_vis = any(t.dispatch for t in self._tasks)
-        has_actions = unread_vis or hidden_vis or dispatch_vis
+        has_actions = unread_vis or hidden_vis
         text = self._list_count.cget('text') or ''
         count_w = (self._list_count_font.measure(text) + px(6)) if text else 0
         gap_btns = px(4) if (unread_vis and hidden_vis) else 0
         actions_w = ((self._unread_jump.winfo_reqwidth() if unread_vis else 0)
                      + gap_btns
                      + (self._hidden_switch.winfo_reqwidth() if hidden_vis else 0))
-        dispatch_w = self._dispatch_btn.winfo_reqwidth() + px(4) if dispatch_vis else 0
-        separate = dispatch_vis and avail > 1 and actions_w + dispatch_w + px(12) > avail
-        actions_w += dispatch_w
         single_need = px(10) + count_w + px(6) + actions_w + px(6)
         stacked = bool(has_actions and avail > 1 and single_need > avail)
         full_budget = max(1, avail - px(20)) if avail > 1 else 0
         wrap_w = full_budget if (avail > 1 and (stacked or not has_actions) and count_w > full_budget) else 0
-        state = (stacked, unread_vis, hidden_vis, wrap_w, dispatch_vis, separate)
+        state = (stacked, unread_vis, hidden_vis, wrap_w)
         if state == self._list_header_layout:
             return
         self._list_header_layout = state
@@ -2120,11 +2114,6 @@ class MonitorWindow:
         else:
             self._hidden_switch.grid_remove()
 
-        if dispatch_vis:
-            self._dispatch_btn.grid(row=int(separate), column=0 if separate else 2,
-                                    columnspan=3 if separate else 1, sticky='w', padx=(px(4), 0))
-        else:
-            self._dispatch_btn.grid_remove()
         self._list_count.configure(wraplength=wrap_w)
         if not has_actions:
             self._header_actions.grid_remove()

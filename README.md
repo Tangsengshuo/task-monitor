@@ -12,7 +12,9 @@ Windows 上，监控先检查本机反重力 CLI 的登录状态。登录后，�
 
 仓库自带 Python MCP 桥接和本地 CLI 执行器，可选接入 DSH。绑定到 Antigravity 桌面会话后可通过官方 Remote Control 网页投递。安装条件与账户配置见下文。
 
-**DSH 派单 2.0** 在任务列表提供「DSH 分析」，可查看每轮使用的模型、推理档位、工具、Token、进度与独立验收状态。已接入的电脑在本目录运行 `powershell.exe -NoProfile -ExecutionPolicy Bypass -File .\Update-TaskMonitor.ps1` 即可联动更新。首次从旧版本升级请先执行 `git pull --ff-only` 获取脚本。详见[更新、离线安装和回滚](docs/dispatch-v2.md)。
+**DSH 派单 2.0** 随任务历史在本机记录每轮的模型、推理档位、工具、Token、进度和验收状态。需要排查时，右键点击任务列表，选择「DSH 派单分析…」。
+
+已接入的电脑在本目录运行 `powershell.exe -NoProfile -ExecutionPolicy Bypass -File .\Update-TaskMonitor.ps1` 即可联动更新。首次从旧版本升级请先执行 `git pull --ff-only` 获取脚本。详见[更新、离线安装和回滚](docs/dispatch-v2.md)。
 
 ![任务分组与绑定页，使用合成会话和任务](docs/bindings-demo.png)
 
