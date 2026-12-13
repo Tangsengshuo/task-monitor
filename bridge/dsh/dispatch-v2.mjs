@@ -103,7 +103,7 @@ export function hint(t){
   return '\n执行约定（'+tools+'）：先定位再分段读，已有可靠结论复用，批量操作优先本地脚本。长输出留在本机，仅提取必要上下文，错误保留可核对的证据。多阶段可用 todo_write 记录进度。缺少必要工具时报告 [CODEX_HANDOFF] 和工具名。禁止绕过限制。完成原范围全部要求并逐项报告验证与遗留项。';
 }
 // Restrictions are attached only to the resolved agent, never to a preset or global registry.
-export function scopedProfiles(resolveAgent, scopeOf) {
+export function scopedProfiles(resolveAgent) {
   const disposers=new WeakMap();
   return async t=>{
     const d=t.dispatch;
@@ -111,23 +111,32 @@ export function scopedProfiles(resolveAgent, scopeOf) {
     const found=await resolveAgent(t.session_id);
     if(found?.error)throw found.error;
     const agent=found?.agent, ctx=agent?.ctx;
-    if(!ctx||!scopeOf?.(ctx)||!ctx.tools?.restrict||!ctx.tools?.view) {
+    if(!ctx?.tools?.restrict||(!ctx.tools.view&&!ctx.tools.schemas)) {
       if(d.profile==='inspect')throw Error('No scoped tool filtering on this host');
+      d.reason=!ctx?'agent-context':!ctx.tools?.restrict?'restrict-unavailable':'view-unavailable';
       d.mode='unavailable';return;
     }
     const prior=disposers.get(agent);
     if(prior){await prior();disposers.delete(agent);}
-    const scope=scopeOf(ctx), before=ctx.tools.view(scope);
+    // The host creates its scope with the agent as key. A second copy of
+    // dsh-scope would have a different module-local Symbol, especially in Electron.
+    const view=()=>{
+      if(ctx.tools.view)return ctx.tools.view(agent);
+      const visible=new Map(ctx.tools.schemas(agent).map(x=>[x.name,x]));
+      return {visible,restrictableNames:new Set(visible.keys())};
+    };
+    const before=view();
     d.available=before.visible.size;
     const allow=selectTools(d,before.restrictableNames);
     if(allow===null){d.mode='full';d.visible=d.available;return;}
     if(!allow.includes('read')||before.visible.has('run_code')){
       if(d.profile==='inspect')throw Error('Requires native scoped tools');
+      d.reason=before.visible.has('run_code')?'non-native':'no-readable-tool';
       d.mode='unavailable';return;
     }
     const release=ctx.tools.restrict({allow});
     disposers.set(agent,release);
-    const active=ctx.tools.view(scope).visible;
+    const active=view().visible;
     d.visible=active.size;
     d.missing=d.extras.filter(n=>!active.has(n));
     d.mode='limited';

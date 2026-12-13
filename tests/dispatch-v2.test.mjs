@@ -19,12 +19,12 @@ test('native scope, fallback and followup restore prior tool visibility',async()
   const tools={view:()=>({visible,restrictableNames:new Set(names)}),restrict:({allow})=>{
     visible=new Set(allow);return ()=>{visible=new Set(names);release++;};
   }};
-  const agent={ctx:{tools}}, apply=d.scopedProfiles(async()=>({agent}),()=>({}));
+  const agent={ctx:{tools}}, apply=d.scopedProfiles(async()=>({agent}));
   const t={dispatch:{profile:'coding',extras:['pdf_open']}};
   await apply(t);assert.equal(t.dispatch.mode,'limited');assert.equal(visible.has('secret_setup'),false);
   assert.equal(visible.has('pdf_open'),true);
   t.dispatch.profile='full';await apply(t);assert.equal(release,1);assert.equal(visible.size,names.length);
-  t.dispatch.profile='inspect';await assert.rejects(d.scopedProfiles(async()=>({agent}),()=>null)(t));
+  t.dispatch.profile='inspect';await assert.rejects(d.scopedProfiles(async()=>({agent:{}}))(t));
 });
 test('checkpoints retain completed parts without storing command lines or external paths',()=>{
   const t={workspace:os.tmpdir(),prompt_request_id:'r1'};

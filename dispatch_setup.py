@@ -48,9 +48,7 @@ def patch_plugin(s):
     anchor = "const prepared=new Set();"
     s = MARK + "\nimport * as dispatch from './dispatch-v2.mjs';\n" + s
     s = splice(s, anchor, anchor + """
-  const {app:runtime}=await import('./profile.mjs');
-  const scopeImport=await import(pathToFileURL(path.join(runtime,'node_modules/@deepseek-ai/dsh-scope/lib/index.js')).href).catch(()=>({}));
-  const prepareProfile=dispatch.scopedProfiles(id=>ctx.sessionController.agents.resolveAgent(id),scopeImport.scopeOf);""")
+  const prepareProfile=dispatch.scopedProfiles(id=>ctx.sessionController.agents.resolveAgent(id));""")
     s = splice(s, "    prepareCollection,", "    prepareCollection,\n    prepareProfile,")
     old=next((line for line in s.splitlines() if line.lstrip().startswith("const ownedTask=sessionId=>sessionId&&fs.readdirSync(tasks)")),None)
     if old:
