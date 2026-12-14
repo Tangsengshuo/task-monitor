@@ -11,6 +11,7 @@ import subprocess
 import threading
 import time
 import monitor_agy_login
+from bridge.router.quota_profile import isolated_cli
 
 
 @dataclass(frozen=True)
@@ -193,13 +194,7 @@ def _run_agy_query(args):
     env = None
     cwd = None
     if os.name == 'nt':
-        # agy discovers MCP servers in both the user's profile and the workspace.
-        # A detached agy can still launch console-mode MCP children on the desktop.
-        cwd = Path(os.environ['LOCALAPPDATA']) / 'TaskMonitor' / 'quota-cli'
-        cwd.mkdir(parents=True, exist_ok=True)
-        env = dict(os.environ, USERPROFILE=str(cwd), HOME=str(cwd), AGY_CLI_DISABLE_AUTO_UPDATE='true')
-        for key in ('ANTIGRAVITY_GEMINI_DIR', 'ANTIGRAVITY_CONFIG_REL_DIR', 'ANTIGRAVITY_APP_DATA_DIR'):
-            env.pop(key, None)
+        cwd, env = isolated_cli(os.environ)
     # CREATE_NO_WINDOW still gives a Windows console app a usable CONIN$. With
     # no controlling console, agy can silently authenticate but cannot prompt.
     result = subprocess.run([executable('agy'), *args],

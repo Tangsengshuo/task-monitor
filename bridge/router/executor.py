@@ -15,6 +15,7 @@ import psutil
 
 import codex_runtime
 import live_jobs
+from quota_profile import isolated_cli
 
 
 class BeforeSend(ValueError):
@@ -262,13 +263,17 @@ async def dispatch(provider, options, peer, env):
     if not cwd.is_absolute() or not cwd.is_dir() or not str(options.get("task", "")).strip():
         raise BeforeSend("Provide a nonempty task and an existing absolute project folder.")
     timeout = cli_timeout(options.get("timeout_seconds", 0))
+    quota_probe = provider == "Gemini" and env.get("TASK_MONITOR_QUOTA_BACKGROUND") == "1"
+    if quota_probe and os.name == "nt":
+        # Scope isolation to agy, not the MCP router or its binding database.
+        # Keep this profile separate from concurrent read-only quota queries.
+        cwd, env = isolated_cli(env, trigger=True)
     args, data = invocation(provider, options, peer, env)
     if provider == "Gemini" and options.get("tier") and "--model" not in args:
         selected = await agy_tier(options["tier"], env, cwd)
         args += ["--model", selected]
     with tempfile.TemporaryFile() as out, tempfile.TemporaryFile() as err:
         flags = getattr(subprocess, "CREATE_NO_WINDOW", 0)
-        quota_probe = provider == "Gemini" and env.get("TASK_MONITOR_QUOTA_BACKGROUND") == "1"
         if quota_probe:
             flags = getattr(subprocess, "DETACHED_PROCESS", 0)
         try:

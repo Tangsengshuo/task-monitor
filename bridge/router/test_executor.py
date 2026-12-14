@@ -102,6 +102,33 @@ class ExecutorTests(unittest.IsolatedAsyncioTestCase):
             with self.assertRaises(ValueError):
                 executor.receipt("Gemini",payload,self.peer)
 
+    @unittest.skipUnless(os.name == "nt", "Windows quota profile")
+    async def test_quota_isolation_reaches_cli_and_never_changes_normal_dispatch(self):
+        overrides = {"ANTIGRAVITY_GEMINI_DIR": "private", "Antigravity_Config_Rel_Dir": "private",
+                     "ANTIGRAVITY_APP_DATA_DIR": "private"}
+        for flag in ("1", "0"):
+            env = dict(os.environ, LOCALAPPDATA=self.project, TASK_MONITOR_QUOTA_BACKGROUND=flag,
+                       HOME="personal", USERPROFILE="personal", **overrides)
+            original = env.copy()
+            with patch.object(executor.asyncio, "create_subprocess_exec", side_effect=OSError) as launch:
+                with self.assertRaises(executor.BeforeSend):
+                    await executor.dispatch("Gemini", self.options, None, env)
+            opts = launch.call_args.kwargs
+            self.assertEqual(env, original)
+            if flag == "0":
+                self.assertEqual(opts["env"], original)
+                self.assertEqual(opts["cwd"], Path(self.project))
+                continue
+            root = Path(self.project) / "TaskMonitor" / "quota-trigger-cli"
+            child = opts["env"]
+            self.assertTrue(root.is_dir())
+            self.assertEqual(opts["cwd"], root)
+            self.assertEqual(child["HOME"], str(root))
+            self.assertEqual(child["USERPROFILE"], str(root))
+            self.assertEqual(child["AGY_CLI_DISABLE_AUTO_UPDATE"], "true")
+            self.assertFalse(set(overrides) & child.keys())
+            self.assertEqual(opts["creationflags"], executor.subprocess.DETACHED_PROCESS)
+
     async def test_quota_probe_still_returns_receipt_without_live_card(self):
         events = [{"event":"init", "conversation_id":self.peer},
                   {"event":"result", "result":{"status":"SUCCESS","conversation_id":self.peer,"response":"OK"}}]
@@ -109,7 +136,7 @@ class ExecutorTests(unittest.IsolatedAsyncioTestCase):
         argv = [sys.executable, "-c", program, "\n".join(map(json.dumps, events))]
         with patch.object(executor, "invocation", return_value=(argv,b"OK")), patch.object(executor.live_jobs, "observe") as observe:
             for flag, visible in (("1",False), ("0",True)):
-                env = dict(os.environ, BRIDGE_CLIENT="Codex", TASK_MONITOR_QUOTA_BACKGROUND=flag)
+                env = dict(os.environ, LOCALAPPDATA=self.project, BRIDGE_CLIENT="Codex", TASK_MONITOR_QUOTA_BACKGROUND=flag)
                 self.assertEqual(await executor.dispatch("Gemini", self.options, None, env), (self.peer,"OK"))
                 self.assertEqual(observe.call_args.args[-1], visible)
 
