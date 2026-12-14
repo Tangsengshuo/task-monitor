@@ -6,14 +6,13 @@ from pathlib import Path
 import re
 import shutil
 import subprocess
-import sys
 import tempfile
 import time
 import uuid
 
 import psutil
 
-import codex_runtime
+import cli_runtime
 import live_jobs
 from quota_profile import isolated_cli
 
@@ -65,20 +64,21 @@ def cli_timeout(value, default=300):
     return min(seconds, 1800) if seconds > 0 else default
 
 
-def executable(provider):
-    name = {"Codex": "codex", "Gemini": "agy", "Claude": "claude"}[provider]
-    configured = os.environ.get(name.upper() + "_BIN")
-    location = configured or shutil.which(name + ".exe")
-    if not location and provider == "Gemini":
-        location = Path(os.environ.get("LOCALAPPDATA", "")) / "agy/bin/agy.exe"
-    if not location and provider == "Claude":
-        location = Path.home() / ".local/bin/claude.exe"
-    path = Path(location or "")
-    if provider == "Codex" and configured:
-        path = codex_runtime.resolve_cli(Path(sys.prefix), path)
+def installation(provider):
+    if provider in ("Codex", "Gemini"):
+        try:
+            return cli_runtime.latest("codex" if provider == "Codex" else "agy")
+        except FileNotFoundError as exc:
+            raise BeforeSend(str(exc)) from exc
+    location = os.environ.get("CLAUDE_BIN") or shutil.which("claude.exe")
+    path = Path(location) if location else Path.home() / ".local/bin/claude.exe"
     if not path.is_absolute() or not path.is_file() or path.suffix.lower() != ".exe":
-        raise BeforeSend(f"Configure {name.upper()}_BIN with the absolute path to the official executable.")
-    return str(path)
+        raise BeforeSend("Configure CLAUDE_BIN with the absolute path to the official executable.")
+    return cli_runtime.Installed(path, "", "env" if os.environ.get("CLAUDE_BIN") else "PATH")
+
+
+def executable(provider):
+    return str(installation(provider).path)
 
 
 def invocation(provider, options, peer, env, *, preflight=False):

@@ -134,6 +134,7 @@ class MorningQuotaTest(unittest.TestCase):
         with TemporaryDirectory() as tmp, patch.dict(os.environ, LOCALAPPDATA=tmp,
                 ANTIGRAVITY_GEMINI_DIR='shared', ANTIGRAVITY_CONFIG_REL_DIR='shared',
                 ANTIGRAVITY_APP_DATA_DIR='shared'), patch('monitor_agy_login.ready', return_value=True), \
+                patch('monitor_quota.executable', return_value='agy'), \
                 patch('monitor_quota.subprocess.run') as launch:
             for command in ('usage', 'credits'):
                 reply = ('{"status":"SUCCESS","command":{"name":"%s","data":{}}}' % command).encode()
@@ -272,6 +273,9 @@ class BridgeDeadlineTest(unittest.IsolatedAsyncioTestCase):
         context.__aenter__.return_value = session
         with (TemporaryDirectory() as tmp, patch('agy_quota_trigger.DATA', Path(tmp)),
               patch.dict(os.environ, AGY_BIN=str(Path(tmp)/'obsolete'/'agy.exe'), PATH=tmp),
+              patch('monitor_quota.cli_runtime.candidates', side_effect=lambda name: [
+                  (Path(tmp)/'obsolete'/'agy.exe', 'env'), (Path(tmp)/'agy.exe', 'PATH')]),
+              patch('monitor_quota.cli_runtime.version', return_value='1.5.30'),
               patch('agy_quota_trigger.bridge_config', return_value={'command':'fixture','env':{'AGY_BIN':os.environ['AGY_BIN']}}),
               patch('agy_quota_trigger.stdio_client', return_value=streams) as connect,
               patch('agy_quota_trigger.ClientSession', return_value=context)):

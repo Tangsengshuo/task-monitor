@@ -8,7 +8,6 @@ import unittest
 import uuid
 from unittest.mock import patch
 
-import codex_runtime
 import executor
 
 
@@ -29,43 +28,6 @@ class ExecutorTests(unittest.IsolatedAsyncioTestCase):
             self.assertNotIsInstance(exc.exception, executor.BeforeSend)
             self.assertNotIn("PRIVATE", str(exc.exception))
             invoke.assert_called_once()
-
-    def test_only_the_previous_bundled_cli_follows_an_installed_upgrade(self):
-        root = Path(self.project)
-        old = codex_runtime.package_dir(root, "0.171.0-win32-x64") / codex_runtime.EXE_PATH
-        current = codex_runtime.package_dir(root) / codex_runtime.EXE_PATH
-        custom = root / "custom" / "codex.exe"
-        for path in (old, custom):
-            path.parent.mkdir(parents=True)
-            path.touch()
-        with patch.object(sys, "prefix", str(root)), patch.dict(os.environ, CODEX_BIN=str(old)):
-            self.assertEqual(executor.executable("Codex"), str(old))
-            current.parent.mkdir(parents=True)
-            current.touch()
-            self.assertEqual(executor.executable("Codex"), str(current))
-            os.environ["CODEX_BIN"] = str(custom)
-            self.assertEqual(executor.executable("Codex"), str(custom))
-
-    def test_cached_gemini_npm_path_only_follows_same_updated_registration(self):
-        root = Path(self.project)
-        old = (root / "Programs/agent-bridge/codex-cli/node_modules/@openai/codex-win32-x64"
-               / codex_runtime.EXE_PATH.relative_to("package"))
-        current = codex_runtime.package_dir(root) / codex_runtime.EXE_PATH
-        current.parent.mkdir(parents=True)
-        current.touch()
-        config = root / ".gemini/config/mcp_config.json"
-        config.parent.mkdir(parents=True)
-        router = Path(codex_runtime.__file__).resolve().with_name("router.py")
-        with patch.object(Path, "home", return_value=root), patch.dict(
-                os.environ, LOCALAPPDATA=str(root), BRIDGE_CLIENT="Gemini"):
-            self.assertEqual(codex_runtime.resolve_cli(root, old), old)
-            for path, target, expected in ((router, current, current), (router, old, old),
-                                           (root / "other.py", current, old)):
-                entry = {"args": [str(path)], "env": {"CODEX_BIN": str(target)}}
-                config.write_text(json.dumps({"mcpServers": {"agent-bridge": entry}}), encoding="utf8")
-                self.assertEqual(codex_runtime.resolve_cli(root, old), expected)
-            config.write_text("{", encoding="utf8")
-            self.assertEqual(codex_runtime.resolve_cli(root, old), old)
 
     def test_codex_astra_ultra_new_and_resumed_calls(self):
         options = dict(self.options, model="gpt-6.3-astra", reasoning_effort="ultra")
@@ -131,7 +93,8 @@ class ExecutorTests(unittest.IsolatedAsyncioTestCase):
             env = dict(os.environ, LOCALAPPDATA=self.project, TASK_MONITOR_QUOTA_BACKGROUND=flag,
                        HOME="personal", USERPROFILE="personal", **overrides)
             original = env.copy()
-            with patch.object(executor.asyncio, "create_subprocess_exec", side_effect=OSError) as launch:
+            with (patch.object(executor, "executable", return_value="agy.exe"),
+                  patch.object(executor.asyncio, "create_subprocess_exec", side_effect=OSError) as launch):
                 with self.assertRaises(executor.BeforeSend):
                     await executor.dispatch("Gemini", self.options, None, env)
             opts = launch.call_args.kwargs

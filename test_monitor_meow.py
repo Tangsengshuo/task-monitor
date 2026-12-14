@@ -157,13 +157,15 @@ class PhoneTests(unittest.TestCase):
             "title": "标题 A B",
             "summary": "- 开头\n第二行",
         }
-        with patch.dict("os.environ", {"CODEX_THREAD_ID": self.b}), patch("subprocess.run") as run:
+        with (patch.dict("os.environ", {"CODEX_THREAD_ID": self.b}), patch("subprocess.run") as run,
+              patch("monitor_meow.cli_runtime.latest", return_value=SimpleNamespace(path=self.root/"codex.exe"))):
             run.return_value = SimpleNamespace(stdout='{"state":"ordinary"}', returncode=1)
             self.assertEqual(invoke("notify", event, self.root)["state"], "ordinary")
             argv = run.call_args.args[0]
             self.assertEqual(argv[argv.index("--thread-id") + 1], self.a)
             self.assertIn("--message=" + event["summary"], argv)
             self.assertNotIn("CODEX_THREAD_ID", run.call_args.kwargs["env"])
+            self.assertTrue(run.call_args.kwargs["env"]["PATH"].startswith(str(self.root)))
 
     def test_late_projection_does_not_notify_for_a_turn_before_enable(self):
         self.store.switch(self.a, True)

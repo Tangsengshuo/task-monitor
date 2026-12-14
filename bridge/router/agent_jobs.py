@@ -27,10 +27,11 @@ async def discover(args, dispatch, check_permission):
     async def one(tool, provider):
         row = {"tool": tool, "cli": CLI[provider], "installed": False}
         try:
-            path = executor.executable(provider)
+            selected = await asyncio.to_thread(executor.installation, provider)
+            path = str(selected.path)
         except executor.BeforeSend:
             return row
-        row.update(installed=True, path=path, source="env" if os.environ.get(CLI[provider].upper() + "_BIN") else "PATH")
+        row.update(installed=True, path=path, source=selected.source, version=selected.version)
         if probe == "installed":
             return row
         timeout = executor.cli_timeout(args.get("timeout_seconds", 0), 15 if probe == "auth" else 120)

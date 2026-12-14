@@ -24,7 +24,7 @@ Windows 上，监控先检查本机反重力 CLI 的登录状态。登录后，�
 
 ## 安装
 
-需要 Windows x64、Python 3.11 或更高版本（含 Tk）。双向派单使用官方 `codex.exe` 和 `agy.exe`。安装器优先使用独立 Codex CLI。如果只检测到桌面应用内置的可执行文件，或未检测到 CLI，则下载并校验固定版本的官方 Windows 独立发行包。建议把仓库放在准备长期保留的目录，桌面客户端会用这个路径启动桥接进程。[Codex for Windows](https://developers.openai.com/codex/windows/) · [Antigravity CLI](https://antigravity.google/docs/cli/reference)
+需要 Windows x64、Python 3.11 或更高版本（含 Tk）。双向派单使用官方 `codex.exe` 和 `agy.exe`。安装器保留独立 Codex CLI 作为备用。如果只检测到桌面应用内置的可执行文件，或未检测到 CLI，则下载并校验固定版本的官方 Windows 独立发行包。建议把仓库放在准备长期保留的目录，桌面客户端会用这个路径启动桥接进程。[Codex for Windows](https://developers.openai.com/codex/windows/) · [Antigravity CLI](https://antigravity.google/docs/cli/reference)
 
 在仓库目录打开 PowerShell，执行：
 
@@ -33,6 +33,8 @@ powershell -NoProfile -ExecutionPolicy Bypass -File .\install.ps1
 ```
 
 脚本在当前目录创建 `.venv`，向 Codex 用户配置 `config.toml` 和 Gemini 用户配置 `.gemini\config\mcp_config.json` 注册名为 `agent-bridge` 的服务，并从两个入口检查 MCP 握手、工具列表和 CLI 路径。两个客户端已打开时，保存当前工作并重新加载对应的 MCP 服务。输出中的 `missing` 表示对应 CLI 路径仍需配置，可用 `-CodexBin`、`-AgyBin` 传入官方 exe 的绝对路径后重跑。
+
+Windows 每次派单、额度查询和定时触发前重新查找已安装的 Codex CLI 和 agy。候选来自已配置的绝对路径、监视器安装目录、Codex 桌面包、WinGet、常用独立安装目录及系统和用户注册的 PATH。按各程序实际返回的稳定版版本号选择最高版本，同版本优先已配置路径。文件未变时复用版本检测结果。更新后可用 agent-bridge 的 `list_agents`（`probe=installed`）核对实际版本、来源和路径。检测不自动下载、不消耗模型额度。若全部候选失效，会在派单前报错。
 
 如果已有同名服务指向其他目录，安装器会在写入前停止。完成旧库迁移后，可显式传入 `-ReplaceExisting` 切换到公开版。安装器备份原配置并保留其他 MCP 服务。可用 `-CodexConfig` 和 `-AgyConfig` 指定独立配置文件做验收；实际使用时，客户端也须加载这些配置。只看监视器界面可以跳过 MCP 注册：
 

@@ -6,11 +6,11 @@ import math
 import os
 from pathlib import Path
 import queue
-import shutil
 import subprocess
 import threading
 import time
 import monitor_agy_login
+from bridge.router import cli_runtime
 from bridge.router.quota_profile import isolated_cli
 
 
@@ -100,24 +100,7 @@ def agy_rows(data):
 
 
 def executable(name):
-    configured = os.environ.get(name.upper() + '_BIN')
-    if configured and Path(configured).is_file():
-        return configured
-    path = shutil.which(name)
-    if path:
-        return path
-    if name == 'agy':
-        path = Path(os.environ.get('LOCALAPPDATA', '')) / 'agy/bin/agy.exe'
-        if path.is_file():
-            return str(path)
-    if name == 'codex' and os.name == 'nt':
-        # Explorer may not inherit the PATH set by Codex Desktop.
-        import psutil
-        for proc in psutil.process_iter(['name', 'exe']):
-            path = proc.info.get('exe')
-            if path and (proc.info.get('name') or '').lower() == 'codex.exe' and Path(path).parent.name == 'resources':
-                return path
-    raise FileNotFoundError(name)
+    return str(cli_runtime.latest(name).path)
 
 
 HIDDEN = getattr(subprocess, 'CREATE_NO_WINDOW', 0)

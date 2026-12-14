@@ -21,7 +21,7 @@ class JobsTests(unittest.IsolatedAsyncioTestCase):
         dispatch = AsyncMock(return_value=types.CallToolResult(content=[]))
         await agent_jobs.parallel({"jobs":jobs}, "Codex", None, dispatch)
         self.assertEqual([call.args[1]["timeout_seconds"] for call in dispatch.await_args_list], [300, 1800])
-        with patch.object(executor, "executable", return_value="fixture.exe"):
+        with patch.object(executor, "installation", return_value=executor.cli_runtime.Installed(Path("fixture.exe"), "1.2.3", "Store")):
             for value, expected in [(0,120), (1801,1800)]:
                 dispatch.reset_mock()
                 await agent_jobs.discover({"probe":"serve", "timeout_seconds":value}, dispatch, lambda:None)
@@ -85,9 +85,10 @@ class JobsTests(unittest.IsolatedAsyncioTestCase):
 
     async def test_discovery_installed_does_not_spawn(self):
         call = AsyncMock()
-        with patch.object(executor, "executable", return_value="fixture.exe"):
+        with patch.object(executor, "installation", return_value=executor.cli_runtime.Installed(Path("fixture.exe"), "1.2.3", "Store")):
             result = await agent_jobs.discover({}, call, lambda: self.fail("unexpected probe"))
         self.assertEqual({r["tool"] for r in json.loads(result.content[0].text)}, set(agent_jobs.PROVIDERS))
+        self.assertTrue(all(r["version"] == "1.2.3" and r["source"] == "Store" for r in json.loads(result.content[0].text)))
         call.assert_not_awaited()
 
     async def test_new_tools_registered(self):

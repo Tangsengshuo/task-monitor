@@ -10,6 +10,8 @@ import uuid
 from contextlib import closing
 from pathlib import Path
 
+from bridge.router import cli_runtime
+
 LABELS = {
     "ready": "等待发送",
     "sending": "正在核对发送",
@@ -78,6 +80,13 @@ def invoke(action, event, home):
         ]
     env = dict(os.environ, PYTHONUTF8="1", CODEX_HOME=str(home))
     env.pop("CODEX_THREAD_ID", None)
+    # The optional receiver resolves codex.exe via PATH. Scope this to its process.
+    try:
+        directory = cli_runtime.latest("codex").path.parent
+    except FileNotFoundError:
+        pass  # Status and ordinary notifications still work without a local CLI.
+    else:
+        env["PATH"] = os.pathsep.join((str(directory), env.get("PATH", "")))
     run = subprocess.run(
         args,
         cwd=script.parent,
