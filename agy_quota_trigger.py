@@ -26,6 +26,7 @@ BEIJING = timezone(timedelta(hours=8))
 WINDOW = 5 * 3600
 MARGIN = 5
 CLI_TIMEOUT = 300  # Allow the configured provider to fall back after a network timeout.
+MODEL_RETRY_DELAYS = (5, 15, 30, 60)
 DATA = Path(os.environ['LOCALAPPDATA']) / 'AntigravityQuotaTrigger'
 
 
@@ -75,28 +76,56 @@ class QuotaModelError(RuntimeError):
     pass
 
 
-def quota_model():
-    try:
-        catalog = run_agy_query(['models'])
-        catalog.check_returncode()
-    except (OSError, subprocess.SubprocessError) as exc:
-        raise QuotaModelError(f'读取反重力模型列表失败：{exc}') from exc
+def read_models():
+    catalog = run_agy_query(['models'])
+    catalog.check_returncode()
     models = []
     for line in catalog.stdout.decode('utf-8-sig', errors='replace').splitlines():
         parts = line.split(None, 1)
         if len(parts) == 2 and parts[0].lower().startswith('gemini-'):
             models.append((parts[0], parts[1].strip().lower()))
+    if not models:
+        raise QuotaModelError('列表中没有 Gemini 模型')
+    return models
+
+
+def model_priority(item):
+    _, label = item
+    family = 2
+    if 'lite' in label or 'nano' in label:
+        family = 0
+    elif 'flash' in label:
+        family = 1
+    efforts = ('minimal', 'low', 'medium', 'high', 'xhigh')
+    effort = next((i for i, name in enumerate(efforts) if label.endswith(f'({name})')), len(efforts))
+    return family, effort
+
+
+def quota_model(*, end=None, now=time.time, sleep=time.sleep):
+    for attempt in range(len(MODEL_RETRY_DELAYS) + 1):
+        try:
+            models = read_models()
+            break
+        except (OSError, subprocess.SubprocessError, QuotaModelError) as exc:
+            if attempt == len(MODEL_RETRY_DELAYS):
+                raise QuotaModelError(f'读取反重力模型列表失败：{exc}') from exc
+            delay = MODEL_RETRY_DELAYS[attempt]
+            if end is not None and now() + delay >= end:
+                raise QuotaModelError('当前时段剩余时间不足以重试模型列表') from exc
+            print(f'模型列表读取失败，{delay} 秒后重试：{exc}', flush=True)
+            sleep(delay)
+            if end is not None and now() >= end:
+                raise QuotaModelError('重试模型列表前时段已结束') from exc
     requested = os.environ.get('TASK_MONITOR_QUOTA_MODEL', '').strip()
     if requested:
         if any(model == requested for model, _ in models):
             return requested
         raise QuotaModelError(f'指定的 Gemini 模型未列出：{requested}')
-    # Preserve catalog order among equally suitable models. Prefer a low-effort
-    # Gemini, using Flash when offered. Orchestrators have separate display names.
+    # Keep the CLI order for ties. Orchestrators have separate display names.
     candidates = [(model, label) for model, label in models if label.startswith('gemini ')]
     if not candidates:
         raise QuotaModelError('当前账号的模型列表中没有可用的 Gemini 模型')
-    return min(candidates, key=lambda item: (not item[1].endswith('(low)'), 'flash' not in item[1]))[0]
+    return min(candidates, key=model_priority)[0]
 
 
 async def bridge(model, check=False):
@@ -143,8 +172,6 @@ def due_at(slot, row, last_ok):
         if reset - WINDOW >= slot:
             return slot
         return reset + MARGIN
-    if row and row.remaining_percent == 100:
-        return slot
     return last_ok + WINDOW + MARGIN if last_ok else slot
 
 
@@ -211,7 +238,7 @@ def run(db, now=time.time, sleep=time.sleep, read=snapshot, send=None):
     if before and before.remaining == '停用':
         raise RuntimeError('Gemini 5 小时额度已停用')
     if send is None:
-        model = preflight(quota_model)
+        model = preflight(lambda: quota_model(end=end, now=now, sleep=sleep))
     sent = now()
     if sent >= end:
         print('本时段已结束')

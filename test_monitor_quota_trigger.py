@@ -12,7 +12,7 @@ import unittest
 from types import SimpleNamespace
 from unittest.mock import AsyncMock, MagicMock, Mock, patch
 
-from agy_quota_trigger import BEIJING, WINDOW, QuotaModelError, bridge, confirmed, open_db, quota_model, run
+from agy_quota_trigger import BEIJING, WINDOW, QuotaModelError, bridge, confirmed, due_at, open_db, quota_model, run
 from monitor_quota import AgyAccessError, Bucket, load_agy
 
 
@@ -22,6 +22,48 @@ class MorningQuotaTest(unittest.TestCase):
     ok = slot + 22.75
     old_reset = slot + WINDOW + 8
     new_reset = old_reset + 11
+
+    def test_full_balance_still_obeys_window_time(self):
+        full = Bucket('Gemini', '5 小时', '100%', self.slot + 60, remaining_percent=100)
+        self.assertEqual(due_at(self.slot, full, None), self.slot + 65)
+        no_reset = Bucket('Gemini', '5 小时', '100%', remaining_percent=100)
+        self.assertEqual(due_at(self.slot, no_reset, self.slot - WINDOW + 7), self.slot + 12)
+
+    def test_catalog_retries_only_before_one_dispatch(self):
+        row = Bucket('Gemini', '5 小时', '100%', self.slot + WINDOW, remaining_percent=100)
+        listing = (b'gemini-test-low\tGemini Test (Low)\n'
+                   b'gemini-flash-lite-high\tGemini Flash Lite (High)\n'
+                   b'gemini-flash-lite-low\tGemini Flash Lite (Low)\n')
+        responses = [subprocess.CompletedProcess([], 1, b''), subprocess.TimeoutExpired('models', 25),
+                     subprocess.CompletedProcess([], 0, b''), subprocess.CompletedProcess([], 0, listing)]
+        waits = []
+        with (TemporaryDirectory() as tmp, closing(open_db(Path(tmp))) as db,
+              patch.dict(os.environ, TASK_MONITOR_QUOTA_MODEL=''),
+              patch('agy_quota_trigger.run_agy_query', side_effect=responses) as query,
+              patch('agy_quota_trigger.bridge', new_callable=AsyncMock) as dispatch):
+            for _ in range(2):
+                self.assertEqual(run(db, now=lambda: self.sent, sleep=waits.append, read=lambda: row), 0)
+            self.assertEqual(waits[:3], [5, 15, 30])
+            self.assertEqual(query.call_count, 4)
+            dispatch.assert_awaited_once_with('gemini-flash-lite-low')
+
+    def test_catalog_retries_are_bounded_and_stop_at_slot_end(self):
+        with patch('agy_quota_trigger.run_agy_query', side_effect=OSError('offline')) as query:
+            waits = []
+            with self.assertRaises(QuotaModelError):
+                quota_model(sleep=waits.append)
+            self.assertEqual(waits, [5, 15, 30, 60])
+            self.assertEqual(query.call_count, 5)
+            query.reset_mock()
+            with self.assertRaises(QuotaModelError):
+                quota_model(end=self.sent + 3, now=lambda: self.sent, sleep=waits.append)
+            query.assert_called_once()
+
+    def test_login_denial_is_not_a_transient_catalog_error(self):
+        with patch('agy_quota_trigger.run_agy_query', side_effect=AgyAccessError('登录失效')) as query:
+            with self.assertRaises(AgyAccessError):
+                quota_model(sleep=self.fail)
+            query.assert_called_once()
 
     def test_live_catalog_selects_gemini_low_after_flash_retires(self):
         listing = (b'claude-test-low\tClaude Test (Low)\n'
