@@ -13,7 +13,7 @@ from types import SimpleNamespace
 from unittest.mock import AsyncMock, MagicMock, Mock, patch
 
 from agy_quota_trigger import BEIJING, WINDOW, QuotaModelError, bridge, confirmed, due_at, open_db, quota_model, run
-from monitor_quota import AgyAccessError, Bucket, load_agy
+from monitor_quota import AgyAccessError, AgyLoginRequired, AgyTransientError, Bucket, load_agy
 
 
 class MorningQuotaTest(unittest.TestCase):
@@ -173,6 +173,64 @@ class MorningQuotaTest(unittest.TestCase):
                 self.assertEqual(run(db, now=now, sleep=lambda _: None, read=lambda: before, send=send), 0)
             send.assert_called_once()
             self.assertIsNone(db.execute('SELECT detail FROM runs').fetchone()[0])
+
+    def test_background_retry_and_login_wait_never_repeat_dispatch(self):
+        row = Bucket('Gemini', '5 小时', '90%', self.slot + WINDOW, remaining_percent=90)
+        after = Bucket('Gemini', '5 小时', '89%', int(self.sent + 80) + WINDOW, remaining_percent=89)
+        read = Mock(side_effect=[AgyTransientError(), AgyTransientError(), AgyLoginRequired(),
+                                 row, AgyTransientError(), after])
+        send = Mock()
+        waits = []
+        with TemporaryDirectory() as tmp, closing(open_db(Path(tmp))) as db:
+            for _ in range(2):
+                self.assertEqual(run(db, now=lambda: self.sent + sum(waits), sleep=waits.append,
+                                     read=read, send=send), 0)
+            self.assertEqual(waits, [5, 15, 60, 0, 5])
+            self.assertEqual(db.execute('SELECT status,detail FROM runs').fetchone(),
+                             ('刷新已核实', None))
+        send.assert_called_once()
+
+    def test_transient_auth_never_falls_through_to_unchecked_send(self):
+        waits = []
+        send = Mock()
+        with (TemporaryDirectory() as tmp, closing(open_db(Path(tmp))) as db,
+              patch('agy_quota_trigger.quota', side_effect=AgyTransientError()) as check):
+            with self.assertRaises(AgyTransientError):
+                run(db, now=lambda: self.slot + WINDOW - 420 + sum(waits), sleep=waits.append, send=send)
+            self.assertEqual(waits, [5, 15, 30, 60, 300])
+            self.assertEqual(check.call_count, 6)
+            self.assertEqual(db.execute('SELECT status,sent FROM runs').fetchone(), ('临时错误，未投递', None))
+        send.assert_not_called()
+
+    def test_no_probe_after_retry_crosses_slot_or_another_worker_sends(self):
+        for expired in (True, False):
+            with self.subTest(expired=expired), TemporaryDirectory() as tmp, closing(open_db(Path(tmp))) as db:
+                read = Mock(side_effect=AgyTransientError())
+                send = Mock()
+                times = iter([self.sent, self.sent, self.slot + WINDOW if expired else self.sent + 5])
+                def wake(delay):
+                    if not expired:
+                        db.execute('UPDATE runs SET status=?,sent=?', ('已开始投递', self.sent))
+                with self.assertRaises(AgyTransientError):
+                    run(db, now=lambda: next(times), sleep=wake, read=read, send=send)
+                read.assert_called_once()
+                send.assert_not_called()
+
+    def test_model_lookup_recovers_after_long_outage_without_replaying_send(self):
+        waits = []
+        row = Bucket('Gemini', '5 小时', '90%', self.slot + WINDOW, remaining_percent=90)
+        listing = subprocess.CompletedProcess([], 0, b'gemini-test-low\tGemini Test (Low)\n')
+        responses = [AgyTransientError()] * 6 + [listing]
+        with (TemporaryDirectory() as tmp, closing(open_db(Path(tmp))) as db,
+              patch.dict(os.environ, TASK_MONITOR_QUOTA_MODEL=''),
+              patch('agy_quota_trigger.run_agy_query', side_effect=responses) as query,
+              patch('agy_quota_trigger.bridge', new_callable=AsyncMock) as dispatch):
+            for _ in range(2):
+                self.assertEqual(run(db, now=lambda: self.sent + sum(waits), sleep=waits.append,
+                                     read=lambda: row), 0)
+            self.assertEqual(waits[:6], [5, 15, 30, 60, 300, 300])
+            self.assertEqual(query.call_count, 7)
+            dispatch.assert_awaited_once_with('gemini-test-low')
 
     @unittest.skipUnless(os.name == 'nt','Windows quota background checks')
     def test_no_cli_until_a_new_login_is_observed(self):

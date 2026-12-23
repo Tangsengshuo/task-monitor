@@ -19,14 +19,16 @@ import uuid
 from mcp import ClientSession, StdioServerParameters
 from mcp.client.stdio import stdio_client
 
-from monitor_quota import AgyAccessError, executable, load_agy, run_agy_query
+from monitor_quota import (AGY_RETRY_DELAYS, AgyAccessError, AgyLoginRequired, AgyTransientError,
+                           executable, load_agy, run_agy_query)
 
 
 BEIJING = timezone(timedelta(hours=8))
 WINDOW = 5 * 3600
 MARGIN = 5
 CLI_TIMEOUT = 300  # Allow the configured provider to fall back after a network timeout.
-MODEL_RETRY_DELAYS = (5, 15, 30, 60)
+MODEL_RETRY_DELAYS = AGY_RETRY_DELAYS
+UNSENT = ('窗口已开启', '服务拒绝，未投递', '模型未就绪，未投递', '临时错误，未投递', '等待登录，未投递')
 DATA = Path(os.environ['LOCALAPPDATA']) / 'AntigravityQuotaTrigger'
 
 
@@ -202,18 +204,40 @@ def run(db, now=time.time, sleep=time.sleep, read=snapshot, send=None):
     slot, end = slot_bounds(now())
     existing = db.execute('SELECT status, sent FROM runs WHERE slot=?', (slot,)).fetchone()
     # Earlier versions recorded an open window without sending the scheduled request.
-    if existing and existing not in (('窗口已开启', None), ('服务拒绝，未投递', None), ('模型未就绪，未投递', None)):
+    if existing and (existing[1] is not None or existing[0] not in UNSENT):
         print(stamp(slot), existing[0])
         return 0 if existing[0] in ('刷新已核实', '窗口已开启，调用成功') else 2
+
     def preflight(query=read):
-        try:
-            return query()
-        except (AgyAccessError, QuotaModelError) as exc:
-            status = '模型未就绪，未投递' if isinstance(exc, QuotaModelError) else '服务拒绝，未投递'
-            db.execute('''INSERT INTO runs(slot,status,detail) VALUES(?,?,?)
-                          ON CONFLICT(slot) DO UPDATE SET status=excluded.status, detail=excluded.detail
-                          WHERE runs.sent IS NULL''', (slot, status, str(exc)))
-            raise
+        # Only retry read-only checks. Once claimed, even an ambiguous delivery
+        # must never enter this loop again.
+        retries = iter(AGY_RETRY_DELAYS)
+        last_status = None
+        while True:
+            try:
+                return query()
+            except (AgyAccessError, QuotaModelError) as exc:
+                delay = None
+                if isinstance(exc, AgyTransientError):
+                    status = '临时错误，未投递'
+                    # A longer outage should not lose the entire slot.
+                    delay = next(retries, 300)
+                elif isinstance(exc, AgyLoginRequired):
+                    status = '等待登录，未投递'
+                    delay = 60  # ready() only checks local evidence until sign-in.
+                else:
+                    status = '模型未就绪，未投递' if isinstance(exc, QuotaModelError) else '服务拒绝，未投递'
+                if status != last_status:
+                    db.execute('''INSERT INTO runs(slot,status,detail) VALUES(?,?,?)
+                                  ON CONFLICT(slot) DO UPDATE SET status=excluded.status, detail=excluded.detail
+                                  WHERE runs.sent IS NULL''', (slot, status, str(exc)))
+                    last_status = status
+                if delay is None or now() + delay >= end:
+                    raise
+                sleep(delay)
+                if now() >= end or db.execute(
+                        'SELECT 1 FROM runs WHERE slot=? AND sent IS NOT NULL', (slot,)).fetchone():
+                    raise
 
     before = preflight()
     if before and before.remaining == '停用':
@@ -246,11 +270,12 @@ def run(db, now=time.time, sleep=time.sleep, read=snapshot, send=None):
     already_open = before and before.reset and slot <= before.reset - WINDOW <= sent < before.reset
     # Commit before dispatch. A second launcher or a crash with an unknown
     # delivery outcome must never cause a second model call for the same slot.
-    claim = db.execute('''INSERT INTO runs(slot,status,sent,old_reset) VALUES(?,?,?,?)
+    placeholders = ','.join('?' for _ in UNSENT)
+    claim = db.execute(f'''INSERT INTO runs(slot,status,sent,old_reset) VALUES(?,?,?,?)
                        ON CONFLICT(slot) DO UPDATE SET status=excluded.status, sent=excluded.sent,
                            old_reset=excluded.old_reset, detail=NULL
-                       WHERE runs.status IN ('窗口已开启','服务拒绝，未投递','模型未就绪，未投递') AND runs.sent IS NULL''',
-                       (slot, '已开始投递', sent, before.reset if before else None))
+                       WHERE runs.status IN ({placeholders}) AND runs.sent IS NULL''',
+                       (slot, '已开始投递', sent, before.reset if before else None, *UNSENT))
     if not claim.rowcount:
         return 0
     try:
@@ -270,6 +295,8 @@ def run(db, now=time.time, sleep=time.sleep, read=snapshot, send=None):
             sleep(delay)
             try:
                 row = read()
+            except AgyTransientError:
+                continue
             except AgyAccessError as access:
                 print(str(access), flush=True)
                 break
@@ -289,6 +316,8 @@ def run(db, now=time.time, sleep=time.sleep, read=snapshot, send=None):
         sleep(delay)
         try:
             row = read()
+        except AgyTransientError:
+            continue
         except AgyAccessError as exc:
             db.execute('UPDATE runs SET detail=? WHERE slot=?', (str(exc), slot))
             print(str(exc), flush=True)

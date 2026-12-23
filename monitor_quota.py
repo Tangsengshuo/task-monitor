@@ -154,9 +154,20 @@ def load_codex():
 
 
 class AgyAccessError(RuntimeError):
-    """The subscription client requires login or refused the current account or location."""
+    """A failed account check must prevent a scheduled send."""
 
 
+class AgyLoginRequired(AgyAccessError):
+    def __init__(self):
+        super().__init__('等待反重力 CLI 登录')
+
+
+class AgyTransientError(AgyAccessError):
+    def __init__(self):
+        super().__init__('反重力查询暂时失败，后台将重试')
+
+
+AGY_RETRY_DELAYS = (5, 15, 30, 60)
 _agy_query_lock = threading.Lock()
 
 
@@ -164,32 +175,59 @@ def run_agy_query(args):
     # Usage and credits share a profile. A denial on one query must be visible to
     # the other before it checks login and starts a second CLI.
     with _agy_query_lock:
-        return _run_agy_query(args)
+        if os.name != 'nt':
+            return _run_agy_query(args)
+        # The scheduler and the UI also share cli.log across processes. A busy
+        # profile is retryable, never evidence of a missing login.
+        import msvcrt
+        try:
+            cwd, env = isolated_cli(os.environ)
+            with (cwd.parent / 'agy-quota.lock').open('a+b') as lock:
+                msvcrt.locking(lock.fileno(), msvcrt.LK_NBLCK, 1)
+                return _run_agy_query(args, cwd, env)
+        except FileNotFoundError:
+            raise
+        except (OSError, subprocess.TimeoutExpired) as exc:
+            raise AgyTransientError() from exc
 
 
-def _run_agy_query(args):
-    try:
-        ready = monitor_agy_login.ready()
-    except OSError as exc:
-        raise AgyAccessError('无法确认反重力 CLI 登录状态') from exc
-    if not ready:
-        raise AgyAccessError('等待反重力 CLI 登录')
-    env = None
-    cwd = None
-    if os.name == 'nt':
-        cwd, env = isolated_cli(os.environ)
+def _run_agy_query(args, cwd=None, env=None):
+    if not monitor_agy_login.ready():
+        raise AgyLoginRequired()
+    log = cwd / monitor_agy_login.CLI_LOG if cwd else None
+    before = monitor_agy_login.log_mark(log) if log else None
     # CREATE_NO_WINDOW still gives a Windows console app a usable CONIN$. With
     # no controlling console, agy can silently authenticate but cannot prompt.
     result = subprocess.run([executable('agy'), *args],
                             input=b'', capture_output=True, timeout=25,
                             creationflags=getattr(subprocess, 'DETACHED_PROCESS', 0), env=env, cwd=cwd)
-    output = (result.stdout + (result.stderr or b'')).lower()
-    if any(message in output for message in (b'authentication required', b'not authenticated', b'please log in to antigravity')):
+    if not result.returncode and result.stdout:
+        if args == ['models'] and any(line.lower().startswith(b'gemini-') for line in result.stdout.splitlines()):
+            return result
+        try:
+            packet = json.loads(result.stdout)
+        except ValueError:
+            packet = None
+        if isinstance(packet, dict) and packet.get('status') == 'SUCCESS':
+            return result
+    output = (result.stdout + b'\n' + (result.stderr or b'')).lower()
+    if b'eligibility check failed' in output and b'not eligible' in output:
+        return result  # load_agy reports the specific account or region restriction.
+    denied = any(message in output for message in (
+        b'authentication required', b'not authenticated', b'please log in to antigravity',
+        b'not logged into antigravity'))
+    problem = monitor_agy_login.auth_problem(output)
+    if log and problem != 'login' and (denied or result.returncode):
+        lines, _ = monitor_agy_login.log_tail(log, before)
+        problem = monitor_agy_login.refresh_problem(lines) or problem
+    if problem == 'retry':
+        raise AgyTransientError()
+    if denied or problem == 'login':
         try:
             monitor_agy_login.remember_denial()
         except OSError:
             pass  # The CLI log also records this denial.
-        raise AgyAccessError('等待反重力 CLI 登录')
+        raise AgyLoginRequired()
     return result
 
 
@@ -318,8 +356,10 @@ class QuotaFeed:
         self.started = {}
         self.samples = {}
         self.origins = {}
+        self.retries = {}
 
     def _read(self, source, read):
+        retry = False
         try:
             rows, error = read(), ''
         except FileNotFoundError:
@@ -328,6 +368,7 @@ class QuotaFeed:
             rows, error = [], '查询超时'
         except AgyAccessError as exc:
             rows, error = [], str(exc)
+            retry = isinstance(exc, AgyTransientError)
         except Exception:
             rows, error = [], '读取失败'
         stamp = time.time()
@@ -338,7 +379,7 @@ class QuotaFeed:
             except (ValueError, OSError):
                 rows, stamp = [], None
             origin = '本地会话记录'
-        self.inbox.put((source, rows, error, stamp, origin))
+        self.inbox.put((source, rows, error, stamp, origin, retry))
 
     def tick(self, force=False):
         changed = False
@@ -349,6 +390,12 @@ class QuotaFeed:
             except queue.Empty:
                 break
             self.pending.discard(source)
+            if len(meta) > 1 and meta[1]:
+                attempt = self.retries.get(source, (0, 0))[0]
+                delay = AGY_RETRY_DELAYS[min(attempt, len(AGY_RETRY_DELAYS) - 1)]
+                self.retries[source] = attempt + 1, time.monotonic() + delay
+            else:
+                self.retries.pop(source, None)
             if error:
                 old_rows, old_stamp, _ = self.samples.get(source, ([], None, ''))
                 if not rows or (old_stamp is not None and (stamp is None or old_stamp >= stamp)):
@@ -360,7 +407,11 @@ class QuotaFeed:
         now = time.monotonic()
         for source, (interval, read) in self.readers.items():
             cooldown = 10 if force else interval
-            if source not in self.pending and now - self.started.get(source, -math.inf) >= cooldown:
+            due = self.started.get(source, -math.inf) + cooldown
+            if source in self.retries:
+                retry_at = self.retries[source][1]
+                due = min(due, retry_at) if force else retry_at
+            if source not in self.pending and now >= due:
                 self.started[source] = now
                 self.pending.add(source)
                 threading.Thread(target=self._read, args=(source, read), daemon=True).start()
